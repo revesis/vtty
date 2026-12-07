@@ -173,9 +173,14 @@ static DWORD WINAPI size_thread(LPVOID p)
     (void)p;
     /* A nested multiplexer forwards CSI 18t to the outer terminal and then echoes
        the reply into the pane, where it is rendered as text on Esc. The size from
-       COLUMNS/LINES is still published to spoof.dll, so only live resize is lost. */
+       COLUMNS/LINES is still published to spoof.dll, so only live resize is lost.
+       NO_SIZE_POLL makes this unconditional for the deployed no-poll binary. */
+#ifdef NO_SIZE_POLL
+    return 0;
+#else
     if (getenv("VTTY_NO_POLL") || getenv("ZELLIJ") || getenv("TMUX") || getenv("STY"))
         return 0;
+#endif
     out = GetStdHandle(STD_OUTPUT_HANDLE);
     for (;;) {
         Sleep(500);
