@@ -280,15 +280,58 @@ static BOOL WINAPI fake_read_a(HANDLE h, LPVOID buf, DWORD nchars, LPDWORD nread
  * waitable object, and reading it blocks the loop. So the wait is redirected to an event
  * that a reader thread signals, and the fake console calls only touch this buffer.
  */
-#define INBUF 65536
+#define INBUF 16384
 static HANDLE g_reader_pipe;
 static HANDLE g_in_event;
 static CRITICAL_SECTION g_in_lock;
 static int g_in_lock_ok;
-static unsigned char g_inbuf[INBUF];
+static wchar_t g_inbuf[INBUF];       /* decoded UTF-16 code units */
 static int g_in_len, g_in_pos;
 
+static unsigned int g_utf8_cp;
+static int g_utf8_need;
+
 static int in_avail(void) { return g_in_len - g_in_pos; }
+
+static void in_push(wchar_t ch)
+{
+    if (g_in_len < INBUF) g_inbuf[g_in_len++] = ch;
+}
+
+static void in_push_cp(unsigned int cp)
+{
+    if (cp <= 0xFFFF) {
+        in_push((wchar_t)cp);
+    } else {
+        cp -= 0x10000;
+        in_push((wchar_t)(0xD800 + (cp >> 10)));
+        in_push((wchar_t)(0xDC00 + (cp & 0x3FF)));
+    }
+}
+
+/* Decode UTF-8 from the pipe into UTF-16: IMEs (pinyin) and pasted Unicode text send
+   multi-byte sequences, which libuv converts back from the UnicodeChar fields. */
+static void in_decode(const unsigned char *b, DWORD n)
+{
+    DWORD i;
+    for (i = 0; i < n; i++) {
+        unsigned char c = b[i];
+        if (!g_utf8_need) {
+            if (c < 0x80) in_push((wchar_t)c);
+            else if ((c & 0xE0) == 0xC0) { g_utf8_cp = c & 0x1F; g_utf8_need = 1; }
+            else if ((c & 0xF0) == 0xE0) { g_utf8_cp = c & 0x0F; g_utf8_need = 2; }
+            else if ((c & 0xF8) == 0xF0) { g_utf8_cp = c & 0x07; g_utf8_need = 3; }
+            else in_push(L'?');
+        } else if ((c & 0xC0) == 0x80) {
+            g_utf8_cp = (g_utf8_cp << 6) | (c & 0x3F);
+            if (--g_utf8_need == 0) { in_push_cp(g_utf8_cp); g_utf8_cp = 0; }
+        } else {
+            g_utf8_need = 0;
+            g_utf8_cp = 0;
+            in_push(L'?');
+        }
+    }
+}
 
 static DWORD WINAPI reader_thread(LPVOID p)
 {
@@ -301,11 +344,8 @@ static DWORD WINAPI reader_thread(LPVOID p)
             break;
         }
         if (g_in_lock_ok) EnterCriticalSection(&g_in_lock);
-        if (in_avail() + (int)n <= INBUF) {
-            memcpy(g_inbuf + g_in_len, tmp, n);
-            g_in_len += (int)n;
-            SetEvent(g_in_event);
-        }
+        in_decode(tmp, n);
+        SetEvent(g_in_event);
         if (g_in_lock_ok) LeaveCriticalSection(&g_in_lock);
     }
     return 0;
@@ -371,18 +411,18 @@ static BOOL WINAPI fake_read_input_w(HANDLE h, PINPUT_RECORD buf, DWORD len, LPD
         n++;
     }
 
-    /* one record per byte, key-down only: libuv ignores releases and may ask for a
-       single record at a time */
+    /* one record per decoded UTF-16 unit, key-down only: libuv ignores releases and
+       may ask for a single record at a time */
     while (n < len && in_avail() > 0) {
-        unsigned char b = g_inbuf[g_in_pos++];
-        wchar_t c = (b < 0x80) ? (wchar_t)b : (wchar_t)0x80;
+        wchar_t c = g_inbuf[g_in_pos++];
         INPUT_RECORD *r = &buf[n];
         memset(r, 0, sizeof(*r));
         r->EventType = KEY_EVENT;
         r->Event.KeyEvent.bKeyDown = TRUE;
         r->Event.KeyEvent.wRepeatCount = 1;
-        r->Event.KeyEvent.wVirtualKeyCode = (WORD)((c == L'\r' || c == L'\n') ? VK_RETURN
-                                                                             : (VkKeyScanW(c) & 0xff));
+        r->Event.KeyEvent.wVirtualKeyCode =
+            (WORD)((c == L'\r' || c == L'\n') ? VK_RETURN
+                  : (c < 0x80 ? (VkKeyScanW(c) & 0xff) : 0));
         r->Event.KeyEvent.uChar.UnicodeChar = c;
         n++;
     }
