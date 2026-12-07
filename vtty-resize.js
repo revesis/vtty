@@ -15,6 +15,38 @@
 const fs = require('fs');
 const file = process.env.VTTY_SIZE_FILE;
 const out = process.stdout;
+const stdin = process.stdin;
+
+// Nested terminals (zellij/tmux) can answer the bridge's CSI 18t poll twice: the
+// bridge consumes one reply and the duplicate leaks into node's stdin, where the
+// TUI renders it as typed text (e.g. "[8;48;190t" on Esc). A size reply is never
+// user input, so strip it before the app reads stdin.
+const origPush = stdin.push.bind(stdin);
+let held = '';
+
+function stripSizeReplies(reply) {
+  let text = held + reply;
+  held = '';
+  // Keep a trailing, possibly incomplete report for the next chunk.
+  const tail = /\x1b\[8;[0-9]*(?:;[0-9]*(?:t)?)?$/.exec(text);
+  if (tail && tail[0].length <= 24) {
+    held = tail[0];
+    text = text.slice(0, -tail[0].length);
+  }
+  return text.replace(/\x1b\[8;[0-9]+;[0-9]+t/g, '');
+}
+
+stdin.push = function (chunk) {
+  if (typeof chunk === 'string') {
+    const text = stripSizeReplies(chunk);
+    return text.length ? origPush(text) : true;
+  }
+  if (Buffer.isBuffer(chunk)) {
+    const text = stripSizeReplies(chunk.toString('latin1'));
+    return text.length ? origPush(Buffer.from(text, 'latin1')) : true;
+  }
+  return origPush(chunk);
+};
 
 if (file && out && out.isTTY) {
   const W = out.write.bind(out);
