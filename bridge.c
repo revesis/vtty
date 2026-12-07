@@ -83,6 +83,8 @@ typedef struct { HANDLE in; HANDLE out; } CopyArgs;
    editor as "[1;1R" or "mintty 3.7.6". Drop reply sequences on the way in: CSI ... R
    (DSR), CSI ... c (DA) and DCS strings (XTVERSION/DECRQSS). Everything else, including
    all keyboard input, passes through untouched. */
+static HANDLE g_size_map;
+static int *g_size;                 /* [0]=cols [1]=rows, shared with spoof.dll */
 static int rp_state, rp_len;
 static char rp_buf[256];
 
@@ -105,6 +107,23 @@ static int filter_dsr(const char *in, int n, char *out)
             break;
         case 2:                                   /* inside CSI */
             if (c >= 0x40 && c <= 0x7e) {
+                if (c == 't' && rp_len > 0) {
+                    int rows = 0, cols = 0;
+                    rp_buf[rp_len] = 0;
+                    if (sscanf(rp_buf, "8;%d;%d", &rows, &cols) == 2 && rows > 0 && cols > 0) {
+                        if (g_size) { g_size[0] = cols; g_size[1] = rows; }
+                        {
+                            const char *sf = getenv("VTTY_SIZE_FILE");
+                            if (sf) {
+                                FILE *f = fopen(sf, "w");
+                                if (f) { fprintf(f, "%d %d\n", cols, rows); fclose(f); }
+                            }
+                        }
+                        if (getenv("VTTY_DEBUG")) { fprintf(stderr, "size reply: %dx%d\n", cols, rows); fflush(stderr); }
+                        rp_state = 0;
+                        break;                       /* terminal size report: swallow */
+                    }
+                }
                 if (c != 'R' && c != 'c') {
                     rp_emit(out, &o, 27); rp_emit(out, &o, '[');
                     for (int k = 0; k < rp_len; k++) rp_emit(out, &o, rp_buf[k]);
@@ -126,6 +145,37 @@ static int filter_dsr(const char *in, int n, char *out)
         }
     }
     return o;
+}
+
+/* Publish the terminal size to the DLL. COLUMNS/LINES give the starting value; the
+   CSI 18t reply keeps it current, so a window resize reaches the application without
+   any console resize event. */
+static void size_setup(DWORD pid)
+{
+    char name[64];
+    int cols = 190, rows = 48;
+    const char *c = getenv("COLUMNS");
+    const char *r = getenv("LINES");
+
+    if (c) cols = atoi(c);
+    if (r) rows = atoi(r);
+    _snprintf(name, sizeof(name), "Local\\vtty-size-%lu", (unsigned long)pid);
+    g_size_map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 16, name);
+    if (!g_size_map) return;
+    g_size = (int *)MapViewOfFile(g_size_map, FILE_MAP_ALL_ACCESS, 0, 0, 16);
+    if (g_size) { g_size[0] = cols; g_size[1] = rows; }
+}
+
+static DWORD WINAPI size_thread(LPVOID p)
+{
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD w = 0;
+    (void)p;
+    for (;;) {
+        Sleep(500);
+        WriteFile(out, "\x1b[18t", 5, &w, NULL);
+    }
+    return 0;
 }
 
 static DWORD WINAPI copy_thread(LPVOID p)
@@ -191,8 +241,9 @@ int main(void)
         fwprintf(stderr, L"bridge: CreateProcess failed (%lu)\n", (unsigned long)GetLastError());
         return 2;
     }
-    { int ok = inject(pi.dwProcessId, g_dll);
-      fwprintf(stderr, L"bridge: pid=%lu inject=%d\n", (unsigned long)pi.dwProcessId, ok); }
+    size_setup(pi.dwProcessId);
+    if (!inject(pi.dwProcessId, g_dll))
+        fwprintf(stderr, L"bridge: injecting spoof.dll failed\n");
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
     CloseHandle(in_r);
@@ -204,10 +255,10 @@ int main(void)
     a2->in = out_r;                          a2->out = GetStdHandle(STD_OUTPUT_HANDLE);
     t1 = CreateThread(NULL, 0, copy_thread, a1, 0, NULL);
     t2 = CreateThread(NULL, 0, copy_thread, a2, 0, NULL);
+    CloseHandle(CreateThread(NULL, 0, size_thread, NULL, 0, NULL));
 
     WaitForSingleObject(pi.hProcess, INFINITE);
-    { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code);
-      fwprintf(stderr, L"bridge: child exit=%lu\n", (unsigned long)code); }
+    { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); }
     TerminateThread(t1, 0);
     TerminateThread(t2, 0);
     CloseHandle(pi.hProcess);

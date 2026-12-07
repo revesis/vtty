@@ -75,6 +75,7 @@ faked console API.
 Works: output rendering, keyboard input, multi-line paste with bracketed-paste
 markers, and filtering of terminal replies.
 
-Not done yet: live resize. A window resize after launch is not propagated to the
-application (size is fixed at startup); the plan is to poll `CSI 18t` from the bridge
-and publish the result through shared memory for the DLL.
+Live resize works through a size file: the bridge polls mintty with `CSI 18t` and
+writes `cols rows` to `$VTTY_SIZE_FILE`; `vtty-resize.js` (preloaded with `node -r`)
+polls that file and emits a `resize` event, which Windows itself never delivers.
+See `docs/resize.md` for the underlying Node/libuv behaviour.

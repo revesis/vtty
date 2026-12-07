@@ -48,6 +48,20 @@ static PFN_GetNumberOfConsoleInputEvents real_GetNumberOfConsoleInputEvents;
 #define VT_FLAG 0x0004
 
 static int g_cols = 80, g_rows = 24;
+static HANDLE g_size_map;
+static int *g_size_view;
+static int g_last_cols, g_last_rows;   /* size already reported via the input stream */
+static int g_size_pending;             /* a WINDOW_BUFFER_SIZE_EVENT is owed to the app */            /* [0]=cols [1]=rows, written by bridge.exe */
+
+static void size_attach(void)
+{
+    char name[64];
+    if (g_size_view) return;
+    _snprintf(name, sizeof(name), "Local\\vtty-size-%lu", (unsigned long)GetCurrentProcessId());
+    g_size_map = OpenFileMappingA(FILE_MAP_READ, FALSE, name);
+    if (g_size_map) g_size_view = (int *)MapViewOfFile(g_size_map, FILE_MAP_READ, 0, 0, 16);
+    if (g_size_view) { g_last_cols = g_size_view[0]; g_last_rows = g_size_view[1]; }
+}
 
 typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
                                          DWORD, DWORD, HANDLE);
@@ -297,6 +311,23 @@ static DWORD WINAPI reader_thread(LPVOID p)
     return 0;
 }
 
+/* When nothing is typed, libuv sits in RegisterWaitForSingleObject and would never see
+   a size change, so poll the shared block and wake the wait when it moves. */
+static DWORD WINAPI size_watch_thread(LPVOID p)
+{
+    (void)p;
+    for (;;) {
+        Sleep(300);
+        size_attach();
+        { static int once; if (!once) { dbg("size view=%p cols=%d", (void*)g_size_view, g_size_view ? g_size_view[0] : -1); once = 1; } }
+        if (g_size_view && (g_size_view[0] != g_last_cols || g_size_view[1] != g_last_rows)) {
+            dbg("size watch: %dx%d -> wake", g_size_view[0], g_size_view[1]);
+            SetEvent(g_in_event);
+        }
+    }
+    return 0;
+}
+
 static void in_setup(void)
 {
     HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
@@ -311,6 +342,7 @@ static void in_setup(void)
     InitializeCriticalSection(&g_in_lock);
     g_in_lock_ok = 1;
     CloseHandle(CreateThread(NULL, 0, reader_thread, NULL, 0, NULL));
+    CloseHandle(CreateThread(NULL, 0, size_watch_thread, NULL, 0, NULL));
     dbg("in_setup pipe=%p event=%p", (void *)g_reader_pipe, (void *)g_in_event);
 }
 
@@ -322,6 +354,23 @@ static BOOL WINAPI fake_read_input_w(HANDLE h, PINPUT_RECORD buf, DWORD len, LPD
         return real_ReadConsoleInputW(h, buf, len, nread);
 
     if (g_in_lock_ok) EnterCriticalSection(&g_in_lock);
+
+    /* libuv turns WINDOW_BUFFER_SIZE_EVENT into a Node "resize" event; without it the
+       application never notices that the window changed size */
+    size_attach();
+    if (g_size_view && (g_size_view[0] != g_last_cols || g_size_view[1] != g_last_rows) &&
+        n < len) {
+        INPUT_RECORD *w = &buf[n];
+        memset(w, 0, sizeof(*w));
+        w->EventType = WINDOW_BUFFER_SIZE_EVENT;
+        w->Event.WindowBufferSizeEvent.dwSize.X = (SHORT)g_size_view[0];
+        w->Event.WindowBufferSizeEvent.dwSize.Y = (SHORT)g_size_view[1];
+        g_last_cols = g_size_view[0];
+        g_last_rows = g_size_view[1];
+        dbg("emit WINDOW_BUFFER_SIZE_EVENT %dx%d", g_last_cols, g_last_rows);
+        n++;
+    }
+
     /* one record per byte, key-down only: libuv ignores releases and may ask for a
        single record at a time */
     while (n < len && in_avail() > 0) {
