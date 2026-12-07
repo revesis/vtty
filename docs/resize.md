@@ -223,6 +223,21 @@ Before blaming Node, confirm the size actually reaches the faked console:
    change after the resize. If they stay constant, the DLL is not returning the new
    size and Patch A cannot work yet.
 
+## Implemented: size-file poller (route C)
+
+`vtty-resize.js` is preloaded with `node -r`; the bridge writes the `CSI 18t` answer to
+`$VTTY_SIZE_FILE`. On a change the preload:
+
+```js
+out.write('[2J[H');   // Ink cannot erase a frame whose wrap changed
+out.columns = cols; out.rows = rows;
+out.emit('resize');
+```
+
+Without the clear, Ink moves the cursor up by the line count of the old frame, which no
+longer matches after a width change, so every resize appends a full new frame below the
+old one. Clearing first makes the redraw start from an empty screen.
+
 ## Summary of what to do
 
 | Route | Effort | Touches |
