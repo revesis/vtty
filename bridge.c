@@ -168,9 +168,15 @@ static void size_setup(DWORD pid)
 
 static DWORD WINAPI size_thread(LPVOID p)
 {
-    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE out;
     DWORD w = 0;
     (void)p;
+    /* A nested multiplexer forwards CSI 18t to the outer terminal and then echoes
+       the reply into the pane, where it is rendered as text on Esc. The size from
+       COLUMNS/LINES is still published to spoof.dll, so only live resize is lost. */
+    if (getenv("VTTY_NO_POLL") || getenv("ZELLIJ") || getenv("TMUX") || getenv("STY"))
+        return 0;
+    out = GetStdHandle(STD_OUTPUT_HANDLE);
     for (;;) {
         Sleep(500);
         WriteFile(out, "\x1b[18t", 5, &w, NULL);
