@@ -8,7 +8,7 @@
 //
 //   * _refreshSize() is neutralised, otherwise any call to it resets columns/rows to the
 //     stale console value and the app renders frames at alternating widths.
-//   * on a stable change (700 ms, longer than the bridge poll), clear the screen (Ink cannot erase a frame whose line count
+//   * on a stable change (700 ms, longer than the bridge poll), clear screen and scrollback (Ink cannot erase a frame whose line count
 //     changed with the width), publish the new size and emit 'resize'.
 'use strict';
 
@@ -44,7 +44,7 @@ if (file && out && out.isTTY) {
     cols = c;
     rows = r;
     pending = null;
-    W('\x1b[2J\x1b[H');   // erase the stale frame, home the cursor
+    W('\x1b[2J\x1b[3J\x1b[H');   // erase screen + scrollback, home the cursor
     out.columns = c;
     out.rows = r;
     out.emit('resize');
