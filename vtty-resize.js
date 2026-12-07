@@ -1,16 +1,15 @@
 // vtty-resize.js - preloaded with `node -r`.
 //
-// Windows never delivers the resize notification Node's tty layer waits for, and
-// libuv caches the console geometry from startup. The bridge knows the real size (it
-// polls mintty with CSI 18t) and writes it to VTTY_SIZE_FILE, so poll that file and
-// synthesize the 'resize' event.
+// Windows never delivers the resize notification Node's tty layer waits for, and the
+// console the DLL fakes keeps reporting the geometry libuv cached at startup (verified:
+// getWindowSize() still returns the old size after a resize). The bridge knows the real
+// size - it polls mintty with CSI 18t - and writes it to VTTY_SIZE_FILE, so this module
+// owns the size instead:
 //
-// Two details matter:
-//   * Ink erases the previous frame by moving up the number of lines it last wrote.
-//     A width change makes that count wrong, so the new frame would be appended
-//     below the old one. Clear the screen before announcing the resize.
-//   * While the window is being dragged the size changes many times; rendering on
-//     every step stacks frames. Wait until the size has been stable for a moment.
+//   * _refreshSize() is neutralised, otherwise any call to it resets columns/rows to the
+//     stale console value and the app renders frames at alternating widths.
+//   * on a stable change (700 ms, longer than the bridge poll), clear the screen (Ink cannot erase a frame whose line count
+//     changed with the width), publish the new size and emit 'resize'.
 'use strict';
 
 const fs = require('fs');
@@ -18,6 +17,9 @@ const file = process.env.VTTY_SIZE_FILE;
 const out = process.stdout;
 
 if (file && out && out.isTTY) {
+  const W = out.write.bind(out);
+  out._refreshSize = function () {};   // we are the only source of truth for the size
+
   let cols = out.columns;
   let rows = out.rows;
   let pending = null;
@@ -37,12 +39,12 @@ if (file && out && out.isTTY) {
       pendingSince = Date.now();
       return;
     }
-    if (Date.now() - pendingSince < 350) return;   // still dragging
+    if (Date.now() - pendingSince < 700) return;   // window still being dragged (bridge polls 18t every 500 ms)
 
     cols = c;
     rows = r;
     pending = null;
-    out.write('\x1b[2J\x1b[H');   // erase the stale frame, home the cursor
+    W('\x1b[2J\x1b[H');   // erase the stale frame, home the cursor
     out.columns = c;
     out.rows = r;
     out.emit('resize');
