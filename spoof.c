@@ -1,0 +1,500 @@
+/*
+ * spoof.c - injected into node: make its pipe stdio look like a Windows console
+ *           (a TTY) so libuv/Ink run the interactive TUI.
+ *
+ * Size comes from COLUMNS/LINES in the environment (the bridge fills them in).
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <string.h>
+#include <stdarg.h>
+#include <io.h>
+#include <fcntl.h>
+
+static void dbg(const char *fmt, ...)
+{
+    FILE *f;
+    va_list ap;
+    if (!getenv("SPOOF_DEBUG")) return;
+    f = fopen("C:/Users/yuki/AppData/Local/Temp/spoof.log", "a");
+    if (!f) return;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
+#include <stdio.h>
+#include <string.h>
+
+typedef DWORD (WINAPI *PFN_GetFileType)(HANDLE);
+typedef BOOL (WINAPI *PFN_GetConsoleMode)(HANDLE, LPDWORD);
+typedef BOOL (WINAPI *PFN_SetConsoleMode)(HANDLE, DWORD);
+typedef BOOL (WINAPI *PFN_GetConsoleScreenBufferInfo)(HANDLE, PCONSOLE_SCREEN_BUFFER_INFO);
+typedef BOOL (WINAPI *PFN_GetConsoleCursorInfo)(HANDLE, PCONSOLE_CURSOR_INFO);
+typedef BOOL (WINAPI *PFN_SetConsoleCursorInfo)(HANDLE, const CONSOLE_CURSOR_INFO *);
+typedef BOOL (WINAPI *PFN_GetNumberOfConsoleInputEvents)(HANDLE, LPDWORD);
+
+static PFN_GetFileType real_GetFileType;
+static PFN_GetConsoleMode real_GetConsoleMode;
+static PFN_SetConsoleMode real_SetConsoleMode;
+static PFN_GetConsoleScreenBufferInfo real_GetConsoleScreenBufferInfo;
+static PFN_GetConsoleCursorInfo real_GetConsoleCursorInfo;
+static PFN_SetConsoleCursorInfo real_SetConsoleCursorInfo;
+static PFN_GetNumberOfConsoleInputEvents real_GetNumberOfConsoleInputEvents;
+
+#define VT_FLAG 0x0004
+
+static int g_cols = 80, g_rows = 24;
+
+typedef HANDLE (WINAPI *PFN_CreateFileW)(LPCWSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
+                                         DWORD, DWORD, HANDLE);
+typedef HANDLE (WINAPI *PFN_CreateFileA)(LPCSTR, DWORD, DWORD, LPSECURITY_ATTRIBUTES,
+                                         DWORD, DWORD, HANDLE);
+typedef BOOL (WINAPI *PFN_RegisterWait)(PHANDLE, HANDLE, WAITORTIMERCALLBACK, PVOID, ULONG, ULONG);
+static PFN_RegisterWait real_RegisterWaitForSingleObject;
+typedef BOOL (WINAPI *PFN_DuplicateHandle)(HANDLE, HANDLE, HANDLE, LPHANDLE, DWORD, BOOL, DWORD);
+static PFN_DuplicateHandle real_DuplicateHandle;
+static PFN_CreateFileW real_CreateFileW;
+static PFN_CreateFileA real_CreateFileA;
+
+static int in_avail(void);
+
+static struct { HANDLE h; int in; } g_fake[16];
+static int g_fake_n;
+
+static int is_ours(HANDLE h)
+{
+    int i;
+    if (h && (h == GetStdHandle(STD_INPUT_HANDLE) ||
+              h == GetStdHandle(STD_OUTPUT_HANDLE) ||
+              h == GetStdHandle(STD_ERROR_HANDLE)))
+        return 1;
+    for (i = 0; i < g_fake_n; i++)
+        if (h == g_fake[i].h) return 1;
+    return 0;
+}
+
+static int is_stdin_handle(HANDLE h)
+{
+    int i;
+    if (h == GetStdHandle(STD_INPUT_HANDLE)) return 1;
+    for (i = 0; i < g_fake_n; i++)
+        if (h == g_fake[i].h) return g_fake[i].in;
+    return 0;
+}
+
+static void remember(HANDLE h, int in)
+{
+    if (g_fake_n < 16) { g_fake[g_fake_n].h = h; g_fake[g_fake_n].in = in; g_fake_n++; }
+}
+
+/* libuv opens CONOUT$/CONIN$ directly; hand back our pipe ends instead */
+static HANDLE fake_open_console(const WCHAR *name)
+{
+    HANDLE base;
+    HANDLE dup = INVALID_HANDLE_VALUE;
+    if (!name) return INVALID_HANDLE_VALUE;
+    if (!_wcsicmp(name, L"CONOUT$") || !_wcsicmp(name, L"CONOUT"))
+        base = GetStdHandle(STD_OUTPUT_HANDLE);
+    else if (!_wcsicmp(name, L"CONIN$") || !_wcsicmp(name, L"CONIN"))
+        base = GetStdHandle(STD_INPUT_HANDLE);
+    else
+        return INVALID_HANDLE_VALUE;
+    if (!base || base == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+    if (!DuplicateHandle(GetCurrentProcess(), base, GetCurrentProcess(), &dup,
+                         0, FALSE, DUPLICATE_SAME_ACCESS))
+        return INVALID_HANDLE_VALUE;
+    remember(dup, base == GetStdHandle(STD_INPUT_HANDLE));
+    return dup;
+}
+
+static HANDLE WINAPI fake_CreateFileW(LPCWSTR name, DWORD access, DWORD share,
+                                      LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                                      DWORD flags, HANDLE tmpl)
+{
+    HANDLE h;
+    if (disp == OPEN_EXISTING && access != 0 && name &&
+        (!_wcsicmp(name, L"CONOUT$") || !_wcsicmp(name, L"CONIN$"))) {
+        h = fake_open_console(name);
+        dbg("CreateFileW %ls -> %p", name, (void*)h);
+        if (h != INVALID_HANDLE_VALUE) return h;
+    }
+    return real_CreateFileW(name, access, share, sa, disp, flags, tmpl);
+}
+
+static HANDLE WINAPI fake_CreateFileA(LPCSTR name, DWORD access, DWORD share,
+                                      LPSECURITY_ATTRIBUTES sa, DWORD disp,
+                                      DWORD flags, HANDLE tmpl)
+{
+    WCHAR w[64];
+    if (name && (!_stricmp(name, "CONOUT$") || !_stricmp(name, "CONIN$")) &&
+        MultiByteToWideChar(CP_ACP, 0, name, -1, w, 64) > 0) {
+        HANDLE h = fake_open_console(w);
+        if (h != INVALID_HANDLE_VALUE) return h;
+    }
+    return real_CreateFileA(name, access, share, sa, disp, flags, tmpl);
+}
+
+static DWORD WINAPI fake_type(HANDLE h)
+{
+    if (is_ours(h)) return FILE_TYPE_CHAR;
+    return real_GetFileType(h);
+}
+
+static BOOL WINAPI fake_mode(HANDLE h, LPDWORD m)
+{
+    if (is_ours(h)) { *m = ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT |
+                           ENABLE_ECHO_INPUT | VT_FLAG; dbg("mode h=%p", (void*)h); return TRUE; }
+    return real_GetConsoleMode(h, m);
+}
+
+static BOOL WINAPI fake_set_mode(HANDLE h, DWORD m)
+{
+    if (is_ours(h)) { dbg("setmode h=%p m=%lu", (void*)h, (unsigned long)m); return TRUE; }
+    return real_SetConsoleMode(h, m);
+}
+
+static BOOL WINAPI fake_sbi(HANDLE h, PCONSOLE_SCREEN_BUFFER_INFO bi)
+{
+    if (is_ours(h)) {
+        dbg("sbi h=%p", (void*)h);
+        memset(bi, 0, sizeof(*bi));
+        bi->dwSize.X = (SHORT)g_cols;
+        bi->dwSize.Y = (SHORT)g_rows;
+        bi->dwCursorPosition.X = 0;
+        bi->dwCursorPosition.Y = 0;
+        bi->wAttributes = 0x07;
+        bi->srWindow.Left = 0;
+        bi->srWindow.Top = 0;
+        bi->srWindow.Right = (SHORT)(g_cols - 1);
+        bi->srWindow.Bottom = (SHORT)(g_rows - 1);
+        bi->dwMaximumWindowSize.X = (SHORT)g_cols;
+        bi->dwMaximumWindowSize.Y = (SHORT)g_rows;
+        return TRUE;
+    }
+    return real_GetConsoleScreenBufferInfo(h, bi);
+}
+
+static BOOL WINAPI fake_ci(HANDLE h, PCONSOLE_CURSOR_INFO ci)
+{
+    if (is_ours(h)) { dbg("gci h=%p", (void*)h); ci->dwSize = 25; ci->bVisible = TRUE; return TRUE; }
+    return real_GetConsoleCursorInfo(h, ci);
+}
+
+static BOOL WINAPI fake_set_ci(HANDLE h, const CONSOLE_CURSOR_INFO *ci)
+{
+    if (is_ours(h)) return TRUE;
+    return real_SetConsoleCursorInfo(h, ci);
+}
+
+static BOOL WINAPI fake_nevents(HANDLE h, LPDWORD n)
+{
+    if (is_ours(h)) {
+        if (is_stdin_handle(h)) { *n = 1; return TRUE; }
+        return FALSE;
+    }
+    return real_GetNumberOfConsoleInputEvents(h, n);
+}
+
+/* ---- console I/O over the pipes ---- */
+
+typedef BOOL (WINAPI *PFN_WriteConsoleW2)(HANDLE, const WCHAR *, DWORD, LPDWORD, LPVOID);
+typedef BOOL (WINAPI *PFN_WriteConsoleA2)(HANDLE, const CHAR *, DWORD, LPDWORD, LPVOID);
+typedef BOOL (WINAPI *PFN_ReadConsoleW2)(HANDLE, LPVOID, DWORD, LPDWORD, LPVOID);
+typedef BOOL (WINAPI *PFN_ReadConsoleA2)(HANDLE, LPVOID, DWORD, LPDWORD, LPVOID);
+typedef BOOL (WINAPI *PFN_ReadConsoleInputW2)(HANDLE, PINPUT_RECORD, DWORD, LPDWORD);
+
+static PFN_WriteConsoleW2 real_WriteConsoleW;
+static PFN_WriteConsoleA2 real_WriteConsoleA;
+static PFN_ReadConsoleW2 real_ReadConsoleW;
+static PFN_ReadConsoleA2 real_ReadConsoleA;
+static PFN_ReadConsoleInputW2 real_ReadConsoleInputW;
+
+static BOOL WINAPI fake_write_w(HANDLE h, const WCHAR *buf, DWORD len, LPDWORD written, LPVOID rsv)
+{
+    DWORD n = 0;
+    char *utf8;
+    int bytes;
+    if (!is_ours(h)) return real_WriteConsoleW(h, buf, len, written, rsv);
+    utf8 = (char *)malloc((size_t)len * 4 + 4);
+    if (!utf8) return FALSE;
+    bytes = WideCharToMultiByte(CP_UTF8, 0, buf, (int)len, utf8, (int)len * 4 + 4, NULL, NULL);
+    if (bytes > 0 && !WriteFile(h, utf8, (DWORD)bytes, &n, NULL)) n = 0;
+    free(utf8);
+    if (written) *written = (n ? len : 0);
+    return n > 0;
+}
+
+static BOOL WINAPI fake_write_a(HANDLE h, const CHAR *buf, DWORD len, LPDWORD written, LPVOID rsv)
+{
+    DWORD n = 0;
+    if (!is_ours(h)) return real_WriteConsoleA(h, buf, len, written, rsv);
+    if (!WriteFile(h, buf, len, &n, NULL)) return FALSE;
+    if (written) *written = n;
+    return TRUE;
+}
+
+static BOOL WINAPI fake_read_w(HANDLE h, LPVOID buf, DWORD nchars, LPDWORD nread, LPVOID rsv)
+{
+    char tmp[4096];
+    DWORD got = 0;
+    int chars;
+    if (!is_ours(h)) return real_ReadConsoleW(h, buf, nchars, nread, rsv);
+    if (!ReadFile(h, tmp, sizeof(tmp), &got, NULL)) return FALSE;
+    if (!got) { if (nread) *nread = 0; return TRUE; }
+    chars = MultiByteToWideChar(CP_UTF8, 0, tmp, (int)got, (WCHAR *)buf, (int)nchars);
+    if (chars <= 0) chars = MultiByteToWideChar(CP_ACP, 0, tmp, (int)got, (WCHAR *)buf, (int)nchars);
+    if (nread) *nread = (chars > 0) ? (DWORD)chars : 0;
+    return TRUE;
+}
+
+static BOOL WINAPI fake_read_a(HANDLE h, LPVOID buf, DWORD nchars, LPDWORD nread, LPVOID rsv)
+{
+    DWORD got = 0;
+    if (!is_ours(h)) return real_ReadConsoleA(h, buf, nchars, nread, rsv);
+    if (!ReadFile(h, buf, nchars, &got, NULL)) return FALSE;
+    if (nread) *nread = got;
+    return TRUE;
+}
+
+/* ---- console input emulation ----
+ * libuv raw mode arms RegisterWaitForSingleObject on the tty handle, then calls
+ * GetNumberOfConsoleInputEvents / ReadConsoleInputW on the loop thread. A pipe is not a
+ * waitable object, and reading it blocks the loop. So the wait is redirected to an event
+ * that a reader thread signals, and the fake console calls only touch this buffer.
+ */
+#define INBUF 65536
+static HANDLE g_reader_pipe;
+static HANDLE g_in_event;
+static CRITICAL_SECTION g_in_lock;
+static int g_in_lock_ok;
+static unsigned char g_inbuf[INBUF];
+static int g_in_len, g_in_pos;
+
+static int in_avail(void) { return g_in_len - g_in_pos; }
+
+static DWORD WINAPI reader_thread(LPVOID p)
+{
+    unsigned char tmp[4096];
+    DWORD n = 0;
+    (void)p;
+    for (;;) {
+        if (!ReadFile(g_reader_pipe, tmp, sizeof(tmp), &n, NULL) || n == 0) {
+            dbg("reader stop n=%lu err=%lu", (unsigned long)n, (unsigned long)GetLastError());
+            break;
+        }
+        if (g_in_lock_ok) EnterCriticalSection(&g_in_lock);
+        if (in_avail() + (int)n <= INBUF) {
+            memcpy(g_inbuf + g_in_len, tmp, n);
+            g_in_len += (int)n;
+            SetEvent(g_in_event);
+        }
+        if (g_in_lock_ok) LeaveCriticalSection(&g_in_lock);
+    }
+    return 0;
+}
+
+static void in_setup(void)
+{
+    HANDLE pipe = GetStdHandle(STD_INPUT_HANDLE);
+
+    if (!pipe || pipe == INVALID_HANDLE_VALUE || g_reader_pipe) return;
+    if (!DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &g_reader_pipe,
+                         0, FALSE, DUPLICATE_SAME_ACCESS))
+        return;
+    g_in_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (!g_in_event) return;
+    remember(g_in_event, 1);
+    InitializeCriticalSection(&g_in_lock);
+    g_in_lock_ok = 1;
+    CloseHandle(CreateThread(NULL, 0, reader_thread, NULL, 0, NULL));
+    dbg("in_setup pipe=%p event=%p", (void *)g_reader_pipe, (void *)g_in_event);
+}
+
+static BOOL WINAPI fake_read_input_w(HANDLE h, PINPUT_RECORD buf, DWORD len, LPDWORD nread)
+{
+    DWORD n = 0;
+
+    if (!is_ours(h) || !is_stdin_handle(h))
+        return real_ReadConsoleInputW(h, buf, len, nread);
+
+    if (g_in_lock_ok) EnterCriticalSection(&g_in_lock);
+    /* one record per byte, key-down only: libuv ignores releases and may ask for a
+       single record at a time */
+    while (n < len && in_avail() > 0) {
+        unsigned char b = g_inbuf[g_in_pos++];
+        wchar_t c = (b < 0x80) ? (wchar_t)b : (wchar_t)0x80;
+        INPUT_RECORD *r = &buf[n];
+        memset(r, 0, sizeof(*r));
+        r->EventType = KEY_EVENT;
+        r->Event.KeyEvent.bKeyDown = TRUE;
+        r->Event.KeyEvent.wRepeatCount = 1;
+        r->Event.KeyEvent.wVirtualKeyCode = (WORD)((c == L'\r' || c == L'\n') ? VK_RETURN
+                                                                             : (VkKeyScanW(c) & 0xff));
+        r->Event.KeyEvent.uChar.UnicodeChar = c;
+        n++;
+    }
+    if (in_avail() == 0) { g_in_pos = g_in_len = 0; ResetEvent(g_in_event); }
+    if (g_in_lock_ok) LeaveCriticalSection(&g_in_lock);
+
+    if (nread) *nread = n;
+    return TRUE;
+}
+
+/* libuv arms RegisterWaitForSingleObject on the tty handle; a pipe is not waitable,
+   so hand the wait our event instead */
+static BOOL WINAPI fake_register_wait(PHANDLE ph, HANDLE h, WAITORTIMERCALLBACK cb,
+                                      PVOID ctx, ULONG ms, ULONG flags)
+{
+    if (g_in_event && is_stdin_handle(h)) h = g_in_event;
+    dbg("regwait h=%p -> %p", (void*)h, (void*)g_in_event);
+    return real_RegisterWaitForSingleObject(ph, h, cb, ctx, ms, flags);
+}
+
+/* uv__tty_read_stop pushes a dummy event to wake the wait; honour it */
+static BOOL WINAPI fake_write_input_w(HANDLE h, const INPUT_RECORD *rec, DWORD len,
+                                      LPDWORD written)
+{
+    (void)h; (void)rec;
+    if (g_in_event) SetEvent(g_in_event);
+    if (written) *written = len;
+    return TRUE;
+}
+
+/* libuv duplicates fd 0-2 handles; remember the copies as ours */
+static BOOL WINAPI fake_dup(HANDLE sp, HANDLE src, HANDLE dp, LPHANDLE dst, DWORD access,
+                            BOOL inherit, DWORD options)
+{
+    BOOL ok = real_DuplicateHandle(sp, src, dp, dst, access, inherit, options);
+    if (ok && dst && is_ours(src)) remember(*dst, is_stdin_handle(src));
+    return ok;
+}
+
+/* ---- IAT patching (same approach as vtcon) ---- */
+static int g_patched;
+
+static void patch_slot(PVOID *slot, PVOID target, PVOID repl)
+{
+    DWORD old;
+    if (*slot != target) return;
+    if (!VirtualProtect(slot, sizeof(PVOID), PAGE_READWRITE, &old)) return;
+    *slot = repl;
+    VirtualProtect(slot, sizeof(PVOID), old, &old);
+    g_patched++;
+}
+
+static void patch_module(HMODULE mod)
+{
+    BYTE *base = (BYTE *)mod;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    IMAGE_NT_HEADERS *nt;
+    IMAGE_DATA_DIRECTORY dir;
+    IMAGE_IMPORT_DESCRIPTOR *imp;
+
+    if (!base || dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!dir.VirtualAddress) return;
+
+    for (imp = (IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress); imp->Name; imp++) {
+        IMAGE_THUNK_DATA *orig, *thunk;
+        if (!imp->FirstThunk) continue;
+        orig = (IMAGE_THUNK_DATA *)(base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk
+                                                                    : imp->FirstThunk));
+        thunk = (IMAGE_THUNK_DATA *)(base + imp->FirstThunk);
+        for (; orig->u1.AddressOfData; orig++, thunk++) {
+            IMAGE_IMPORT_BY_NAME *nm;
+            const char *name;
+            if (IMAGE_SNAP_BY_ORDINAL(orig->u1.Ordinal)) continue;
+            nm = (IMAGE_IMPORT_BY_NAME *)(base + orig->u1.AddressOfData);
+            name = (const char *)nm->Name;
+            if (!strcmp(name, "GetFileType"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_GetFileType, (PVOID)fake_type);
+            else if (!strcmp(name, "GetConsoleMode"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_GetConsoleMode, (PVOID)fake_mode);
+            else if (!strcmp(name, "SetConsoleMode"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_SetConsoleMode, (PVOID)fake_set_mode);
+            else if (!strcmp(name, "GetConsoleScreenBufferInfo"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_GetConsoleScreenBufferInfo, (PVOID)fake_sbi);
+            else if (!strcmp(name, "GetConsoleCursorInfo"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_GetConsoleCursorInfo, (PVOID)fake_ci);
+            else if (!strcmp(name, "SetConsoleCursorInfo"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_SetConsoleCursorInfo, (PVOID)fake_set_ci);
+            else if (!strcmp(name, "GetNumberOfConsoleInputEvents"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_GetNumberOfConsoleInputEvents, (PVOID)fake_nevents);
+            else if (!strcmp(name, "WriteConsoleW"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_WriteConsoleW, (PVOID)fake_write_w);
+            else if (!strcmp(name, "WriteConsoleA"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_WriteConsoleA, (PVOID)fake_write_a);
+            else if (!strcmp(name, "ReadConsoleW"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_ReadConsoleW, (PVOID)fake_read_w);
+            else if (!strcmp(name, "ReadConsoleA"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_ReadConsoleA, (PVOID)fake_read_a);
+            else if (!strcmp(name, "ReadConsoleInputW"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_ReadConsoleInputW, (PVOID)fake_read_input_w);
+            else if (!strcmp(name, "CreateFileW"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_CreateFileW, (PVOID)fake_CreateFileW);
+            else if (!strcmp(name, "CreateFileA"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_CreateFileA, (PVOID)fake_CreateFileA);
+            else if (!strcmp(name, "RegisterWaitForSingleObject"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_RegisterWaitForSingleObject,
+                           (PVOID)fake_register_wait);
+            else if (!strcmp(name, "DuplicateHandle"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_DuplicateHandle, (PVOID)fake_dup);
+        }
+    }
+}
+
+static void patch_all(void)
+{
+    HANDLE snap;
+    MODULEENTRY32 me;
+    snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) { patch_module(GetModuleHandleW(NULL)); return; }
+    me.dwSize = sizeof(me);
+    if (Module32First(snap, &me)) do { patch_module((HMODULE)me.modBaseAddr); } while (Module32Next(snap, &me));
+    CloseHandle(snap);
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID rsv)
+{
+    (void)rsv;
+    if (reason == DLL_PROCESS_ATTACH) {
+        char *c;
+        DisableThreadLibraryCalls(inst);
+        c = getenv("COLUMNS"); if (c) g_cols = atoi(c);
+        c = getenv("LINES");   if (c) g_rows = atoi(c);
+        if (g_cols < 1) g_cols = 80;
+        if (g_rows < 1) g_rows = 24;
+
+        real_GetFileType = (PFN_GetFileType)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetFileType");
+        real_GetConsoleMode = (PFN_GetConsoleMode)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetConsoleMode");
+        real_SetConsoleMode = (PFN_SetConsoleMode)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "SetConsoleMode");
+        real_GetConsoleScreenBufferInfo = (PFN_GetConsoleScreenBufferInfo)GetProcAddress(
+            GetModuleHandleW(L"kernel32.dll"), "GetConsoleScreenBufferInfo");
+        real_GetConsoleCursorInfo = (PFN_GetConsoleCursorInfo)GetProcAddress(
+            GetModuleHandleW(L"kernel32.dll"), "GetConsoleCursorInfo");
+        real_SetConsoleCursorInfo = (PFN_SetConsoleCursorInfo)GetProcAddress(
+            GetModuleHandleW(L"kernel32.dll"), "SetConsoleCursorInfo");
+        real_GetNumberOfConsoleInputEvents = (PFN_GetNumberOfConsoleInputEvents)GetProcAddress(
+            GetModuleHandleW(L"kernel32.dll"), "GetNumberOfConsoleInputEvents");
+        real_WriteConsoleW = (PFN_WriteConsoleW2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "WriteConsoleW");
+        real_WriteConsoleA = (PFN_WriteConsoleA2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "WriteConsoleA");
+        real_ReadConsoleW = (PFN_ReadConsoleW2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadConsoleW");
+        real_ReadConsoleA = (PFN_ReadConsoleA2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadConsoleA");
+        real_ReadConsoleInputW = (PFN_ReadConsoleInputW2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadConsoleInputW");
+        real_CreateFileW = (PFN_CreateFileW)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateFileW");
+        real_CreateFileA = (PFN_CreateFileA)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateFileA");
+        real_DuplicateHandle = (PFN_DuplicateHandle)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "DuplicateHandle");
+        real_RegisterWaitForSingleObject = (PFN_RegisterWait)GetProcAddress(
+            GetModuleHandleW(L"kernel32.dll"), "RegisterWaitForSingleObject");
+        patch_all();
+        in_setup();
+        dbg("attach patched=%d cols=%d rows=%d", g_patched, g_cols, g_rows);
+    }
+    return TRUE;
+}
