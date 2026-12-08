@@ -41,6 +41,14 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
   dropped on the way in - a TUI renders them as text when it is not expecting them, and
   the bridge no longer needs any of them. `VTTY_KEEP_REPLIES=1` forwards them instead,
   for applications that do handle their own replies.
+
+  This is not just tidiness. A bundled colour query is answered with a DA1 (`CSI ? ... c`)
+  sentinel *last*, and pi - for one - throws its pending query away the moment DA1
+  arrives, so a colour reply that lands after the sentinel is treated as typed text and
+  printed in the editor (`11;rgb:0000/0000/0000`). mintty answers DA1 first, because it
+  is local and instant, while its colour replies travel the slower path - exactly the
+  wrong order. Dropping replies keeps the application on its fallback path (default
+  colours) and nothing leaks.
 - Pointer *hover* reports (`ESC [ < 35 ; x ; y M`, sent in a constant stream once a
   program enables `?1003h`) are dropped too: a line-oriented prompt (Node's readline,
   e.g. a "rename session" dialog) prints them as text and the stream buries the ESC
