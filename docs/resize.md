@@ -1,3 +1,10 @@
+> **Superseded (current behaviour).** The bridge now reads the pty's window size with
+> `stty size` and republishes it to `spoof.dll`; the DLL turns a change into a
+> `WINDOW_BUFFER_SIZE_EVENT`, which libuv delivers as the `resize` event. No terminal
+> query, no size file and no `node -r` preload take part any more. The analysis below
+> explains why a native process receives no resize notification of its own, and
+> documents the CSI 18t scheme this replaced.
+
 # Making terminal resize work on Windows 7 (patching Node/libuv)
 
 Status: **not implemented**. This document records what blocks live resize in the

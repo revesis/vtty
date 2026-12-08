@@ -34,9 +34,9 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
   `RegisterWaitForSingleObject` is redirected to an event, a reader thread fills a
   buffer and signals it, and `ReadConsoleInputW` only ever returns buffered bytes
   (one key-down record per byte, never blocking the event loop).
-- Terminal replies (`CSI ... R`, `CSI ... c`, DCS strings) are dropped on the input
-  path in `bridge.exe`: the application asks the terminal for its capabilities, and
-  the answers would otherwise be inserted into the editor as text.
+- The bridge never asks the terminal anything, so every byte arriving on stdin belongs
+  to the child: replies to the *application's* own queries (cursor position, device
+  attributes, colours) reach it instead of being dropped.
 
 ## Layout
 
@@ -45,7 +45,7 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
 | `spoof.c`, `spoof.dll` | injected DLL: TTY spoofing + console-API emulation over pipes |
 | `bridge.c`, `bridge.exe` | launcher: pipes the child, injects the DLL, copies bytes |
 | `tools/key.c` | test aid: focus a window by title and send Enter / paste / Shift+Insert |
-| `tools/*.js` | probe scripts that dump what the child receives on stdin |
+| `tools/archive/*.js` | older probe scripts, kept for reference |
 
 ## Build
 
@@ -67,15 +67,20 @@ exec_but_keep_shell /d/git2/codebuddy/vtty/bridge.exe \
     "$(cygpath -w /path/to/app.js)" --your --args
 ```
 
-The window size is read from `COLUMNS`/`LINES` at startup and reported through the
-faked console API.
+The window size is read from the pty with `stty size` (a native process may read
+termios even though it cannot write it) and reported through the faked console API; it
+is re-read every 500 ms, so a window resize reaches the application as a console resize
+event.
 
 ## Status
 
 Works: output rendering, keyboard input, multi-line paste with bracketed-paste
-markers, and filtering of terminal replies.
+markers, terminal replies reaching the application, and live resize.
 
-Live resize works through a size file: the bridge polls mintty with `CSI 18t` and
-writes `cols rows` to `$VTTY_SIZE_FILE`; `vtty-resize.js` (preloaded with `node -r`)
-polls that file and emits a `resize` event, which Windows itself never delivers.
-See `docs/resize.md` for the underlying Node/libuv behaviour.
+Live resize needs no cooperation from the terminal: the bridge polls `stty size` for the
+pty's window size, publishes it to `spoof.dll`, and the DLL turns a change into the
+console resize event libuv waits for - the one behind `process.stdout.on('resize')`.
+Earlier versions asked the terminal with `CSI 18t` and ferried the answer to Node
+through a size file and a preloaded module; that round trip is fragile inside nested
+multiplexers and has been removed (`docs/resize.md` keeps the background on why a native
+process gets no resize notification of its own).

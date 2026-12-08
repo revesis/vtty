@@ -5,7 +5,19 @@
  * Run under mintty via:
  *   sh -c 'stty raw -echo; exec bridge.exe node app.js'
  * mintty renders the child's ANSI output natively and delivers keyboard input as
- * raw bytes, which is exactly what a TUI needs.
+ * raw bytes, which is exactly what a TUI needs. spoof.dll makes the child's pipes
+ * look like a console so it runs in its TUI mode.
+ *
+ * The window size is published to spoof.dll through a small shared mapping; it is
+ * refreshed by asking the pty itself (`stty size`) rather than by querying the
+ * terminal, because a query/reply round trip is fragile here: the reply can be
+ * swallowed by whichever component happens to be parsing, or echoed into the pane.
+ * Reading the pty's termios needs no cooperation from the terminal, and works from
+ * a native process (it only reads, never writes, termios).
+ *
+ * Because the bridge no longer asks the terminal anything, every byte arriving on
+ * stdin belongs to the child: terminal replies to the *child's* own queries (cursor
+ * position, device attributes, colours) now reach it instead of being dropped.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -13,9 +25,30 @@
 #include <stdio.h>
 #include <wchar.h>
 #include <ctype.h>
+#include <stdarg.h>
 #include <string.h>
 
 static wchar_t g_dll[MAX_PATH];
+
+/* Opt-in diagnostics; never written to stderr, which is the terminal itself. */
+static void dbg(const char *fmt, ...)
+{
+    char path[MAX_PATH];
+    char dir[MAX_PATH];
+    FILE *f;
+    va_list ap;
+
+    if (!getenv("VTTY_DEBUG")) return;
+    if (!GetTempPathA(MAX_PATH, dir)) return;
+    _snprintf(path, sizeof(path), "%sbridge-debug.log", dir);
+    f = fopen(path, "a");
+    if (!f) return;
+    va_start(ap, fmt);
+    vfprintf(f, fmt, ap);
+    va_end(ap);
+    fputc('\n', f);
+    fclose(f);
+}
 
 static int dll_next_to_me(wchar_t *path, DWORD cap)
 {
@@ -78,132 +111,176 @@ static int inject(DWORD pid, const wchar_t *dll)
 
 typedef struct { HANDLE in; HANDLE out; } CopyArgs;
 
-/* Terminals answer the app's capability queries (cursor position, device attributes,
-   XTVERSION ...) and Ink does not consume those replies reliably, so they end up in the
-   editor as "[1;1R" or "mintty 3.7.6". Drop reply sequences on the way in: CSI ... R
-   (DSR), CSI ... c (DA) and DCS strings (XTVERSION/DECRQSS). Everything else, including
-   all keyboard input, passes through untouched. */
+/* ---- terminal size --------------------------------------------------------- */
+
 static HANDLE g_size_map;
 static int *g_size;                 /* [0]=cols [1]=rows, shared with spoof.dll */
-static int rp_state, rp_len;
-static char rp_buf[256];
 
-static void rp_emit(char *out, int *o, char c) { out[(*o)++] = c; }
-
-static int filter_dsr(const char *in, int n, char *out)
+/* `stty.exe` from the MSYS installation this shell came from. VTTY_STTY overrides. */
+static int find_stty(wchar_t *out, DWORD cap)
 {
-    int i, o = 0;
-    for (i = 0; i < n; i++) {
-        char c = in[i];
-        switch (rp_state) {
-        case 0:
-            if (c == 27) rp_state = 1;
-            else rp_emit(out, &o, c);
-            break;
-        case 1:                                   /* after ESC */
-            if (c == '[') { rp_state = 2; rp_len = 0; }
-            else if (c == 'P') { rp_state = 3; }  /* DCS: drop until ST */
-            else { rp_emit(out, &o, 27); rp_emit(out, &o, c); rp_state = 0; }
-            break;
-        case 2:                                   /* inside CSI */
-            if (c >= 0x40 && c <= 0x7e) {
-                if (c == 't' && rp_len > 0) {
-                    int rows = 0, cols = 0;
-                    rp_buf[rp_len] = 0;
-                    if (sscanf(rp_buf, "8;%d;%d", &rows, &cols) == 2 && rows > 0 && cols > 0) {
-                        if (g_size) { g_size[0] = cols; g_size[1] = rows; }
-                        {
-                            const char *sf = getenv("VTTY_SIZE_FILE");
-                            if (sf) {
-                                FILE *f = fopen(sf, "w");
-                                if (f) { fprintf(f, "%d %d\n", cols, rows); fclose(f); }
-                            }
-                        }
-                        if (getenv("VTTY_DEBUG")) { fprintf(stderr, "size reply: %dx%d\n", cols, rows); fflush(stderr); }
-                        rp_state = 0;
-                        break;                       /* terminal size report: swallow */
-                    }
-                }
-                if (c != 'R' && c != 'c') {
-                    rp_emit(out, &o, 27); rp_emit(out, &o, '[');
-                    for (int k = 0; k < rp_len; k++) rp_emit(out, &o, rp_buf[k]);
-                    rp_emit(out, &o, c);
-                }
-                rp_state = 0;
-            } else if (rp_len < (int)sizeof(rp_buf)) {
-                rp_buf[rp_len++] = c;
-            } else {
-                rp_state = 0;
-            }
-            break;
-        case 3:                                   /* inside DCS: swallow everything */
-            if (c == 27) rp_state = 4;
-            break;
-        default:                                  /* DCS saw ESC; look for backslash */
-            rp_state = (c == '\\') ? 0 : 3;
-            break;
-        }
+    static const wchar_t *vars[] = { L"EXEPATH", L"MINGW_PREFIX", L"MSYSTEM_PREFIX" };
+    const wchar_t *configured = _wgetenv(L"VTTY_STTY");
+    int i;
+
+    if (configured && configured[0] &&
+        GetFileAttributesW(configured) != INVALID_FILE_ATTRIBUTES) {
+        wcsncpy(out, configured, cap - 1);
+        out[cap - 1] = 0;
+        return 1;
     }
-    return o;
+    /* EXEPATH is <git>\bin and MINGW_PREFIX is <git>/mingw64: both sit one level
+       below the root that holds usr\bin\stty.exe. */
+    for (i = 0; i < (int)(sizeof(vars) / sizeof(vars[0])); i++) {
+        const wchar_t *prefix = _wgetenv(vars[i]);
+        wchar_t root[MAX_PATH];
+        wchar_t *slash;
+        if (!prefix || !prefix[0]) continue;
+        wcsncpy(root, prefix, MAX_PATH - 1);
+        root[MAX_PATH - 1] = 0;
+        slash = wcsrchr(root, L'\\');
+        if (!slash) slash = wcsrchr(root, L'/');
+        if (!slash) continue;
+        *slash = 0;
+        _snwprintf(out, cap, L"%ls\\usr\\bin\\stty.exe", root);
+        out[cap - 1] = 0;
+        if (GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return 1;
+    }
+    return 0;
 }
 
-/* Publish the terminal size to the DLL. COLUMNS/LINES give the starting value; the
-   CSI 18t reply keeps it current, so a window resize reaches the application without
-   any console resize event. */
+/* Ask the pty for its size: `stty size` prints "rows cols". The child inherits our
+   stdin (the pty) and nothing else - the handle list keeps our own pipes in. */
+static int read_pty_size(int *cols, int *rows)
+{
+    wchar_t stty[MAX_PATH];
+    wchar_t cmdline[MAX_PATH + 16];
+    SECURITY_ATTRIBUTES sa;
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    HANDLE read_end = NULL, write_end = NULL;
+    char buf[64];
+    DWORD got = 0;
+    int ok = 0;
+
+    if (!find_stty(stty, MAX_PATH)) return 0;
+    _snwprintf(cmdline, MAX_PATH + 16, L"\"%ls\" size", stty);
+    cmdline[MAX_PATH + 15] = 0;
+
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = NULL;
+    sa.bInheritHandle = TRUE;
+    if (!CreatePipe(&read_end, &write_end, &sa, 0)) return 0;
+    SetHandleInformation(read_end, HANDLE_FLAG_INHERIT, 0);
+
+    ZeroMemory(&si, sizeof(si));
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    /* Our stdin is the pty: the child needs it to answer with the window size, and
+       that is the only thing it should touch. */
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = write_end;
+    si.hStdError = write_end;
+
+    ZeroMemory(&pi, sizeof(pi));
+    if (CreateProcessW(NULL, cmdline, NULL, NULL, TRUE,
+                       CREATE_UNICODE_ENVIRONMENT, NULL, NULL, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(write_end);
+        write_end = NULL;
+        if (ReadFile(read_end, buf, sizeof(buf) - 1, &got, NULL) && got > 0) {
+            int r = 0, c = 0;
+            buf[got] = 0;
+            if (sscanf(buf, "%d %d", &r, &c) == 2 && r > 0 && c > 0) {
+                *rows = r;
+                *cols = c;
+                ok = 1;
+            } else {
+                dbg("stty size: unexpected output %s", buf);
+            }
+        }
+        WaitForSingleObject(pi.hProcess, 2000);
+        CloseHandle(pi.hProcess);
+    } else {
+        dbg("stty: CreateProcess failed %lu", GetLastError());
+    }
+    if (write_end) CloseHandle(write_end);
+    CloseHandle(read_end);
+    return ok;
+}
+
+/* Publish the size to spoof.dll (which reports it through the faked console API and
+   turns a change into a WINDOW_BUFFER_SIZE_EVENT, i.e. the application's resize). The
+   size file is still written for launchers that poll it. */
+static void publish_size(int cols, int rows)
+{
+    const char *size_file;
+
+    if (g_size) {
+        g_size[0] = cols;
+        g_size[1] = rows;
+    }
+    size_file = getenv("VTTY_SIZE_FILE");
+    if (size_file) {
+        FILE *f = fopen(size_file, "w");
+        if (f) {
+            fprintf(f, "%d %d\n", cols, rows);
+            fclose(f);
+        }
+    }
+    dbg("size: %dx%d", cols, rows);
+}
+
+/* COLUMNS/LINES from the shell give the starting value; the poller keeps it current. */
 static void size_setup(DWORD pid)
 {
     char name[64];
-    int cols = 190, rows = 48;
-    const char *c = getenv("COLUMNS");
-    const char *r = getenv("LINES");
+    int cols = 0, rows = 0;
+    char *c = NULL, *r = NULL;
+    char buf[64];
 
-    if (c) cols = atoi(c);
-    if (r) rows = atoi(r);
     _snprintf(name, sizeof(name), "Local\\vtty-size-%lu", (unsigned long)pid);
     g_size_map = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 16, name);
     if (!g_size_map) return;
     g_size = (int *)MapViewOfFile(g_size_map, FILE_MAP_ALL_ACCESS, 0, 0, 16);
-    if (g_size) { g_size[0] = cols; g_size[1] = rows; }
+
+    if (!read_pty_size(&cols, &rows)) {
+        /* No stty to ask: fall back to what the shell exported. */
+        DWORD n = GetEnvironmentVariableA("COLUMNS", buf, sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) { buf[n] = 0; c = buf; cols = atoi(c); }
+        n = GetEnvironmentVariableA("LINES", buf, sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) { buf[n] = 0; r = buf; rows = atoi(r); }
+        (void)c;
+        (void)r;
+    }
+    if (cols <= 0) cols = 80;
+    if (rows <= 0) rows = 24;
+    publish_size(cols, rows);
 }
 
 static DWORD WINAPI size_thread(LPVOID p)
 {
-    HANDLE out;
-    DWORD w = 0;
     (void)p;
-    /* A nested multiplexer forwards CSI 18t to the outer terminal and then echoes
-       the reply into the pane, where it is rendered as text on Esc. The size from
-       COLUMNS/LINES is still published to spoof.dll, so only live resize is lost.
-       NO_SIZE_POLL makes this unconditional for the deployed no-poll binary. */
-#ifdef NO_SIZE_POLL
-    return 0;
-#else
-    if (getenv("VTTY_NO_POLL") || getenv("ZELLIJ") || getenv("TMUX") || getenv("STY"))
-        return 0;
-#endif
-    out = GetStdHandle(STD_OUTPUT_HANDLE);
     for (;;) {
+        int cols = 0, rows = 0;
         Sleep(500);
-        WriteFile(out, "\x1b[18t", 5, &w, NULL);
+        if (!read_pty_size(&cols, &rows)) continue;
+        if (g_size && g_size[0] == cols && g_size[1] == rows) continue;
+        publish_size(cols, rows);
     }
     return 0;
 }
 
+/* ---- byte pump ------------------------------------------------------------- */
+
 static DWORD WINAPI copy_thread(LPVOID p)
 {
     CopyArgs *a = (CopyArgs *)p;
-    char buf[8192], out[sizeof(buf) * 2];
+    char buf[8192];
     DWORD n = 0, w = 0;
-    int from_stdin = (a->in == GetStdHandle(STD_INPUT_HANDLE));
 
     while (ReadFile(a->in, buf, sizeof(buf), &n, NULL) && n > 0) {
-        if (from_stdin) {
-            int m = filter_dsr(buf, (int)n, out);
-            if (m <= 0) continue;
-            if (!WriteFile(a->out, out, (DWORD)m, &w, NULL)) break;
-        } else {
-            if (!WriteFile(a->out, buf, n, &w, NULL)) break;
-        }
+        if (!WriteFile(a->out, buf, n, &w, NULL)) break;
     }
     if (a->out != GetStdHandle(STD_OUTPUT_HANDLE)) CloseHandle(a->out);
     return 0;
