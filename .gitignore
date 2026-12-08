@@ -1,2 +1,7 @@
-.build/
+*.exe
+*.dll
+*.o
+*.obj
 *.log
+*.tmp
+.build/
