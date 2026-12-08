@@ -49,9 +49,8 @@ static PFN_GetNumberOfConsoleInputEvents real_GetNumberOfConsoleInputEvents;
 
 static int g_cols = 80, g_rows = 24;
 static HANDLE g_size_map;
-static int *g_size_view;
+static int *g_size_view;               /* [0]=cols [1]=rows, written by bridge.exe */
 static int g_last_cols, g_last_rows;   /* size already reported via the input stream */
-static int g_size_pending;             /* a WINDOW_BUFFER_SIZE_EVENT is owed to the app */            /* [0]=cols [1]=rows, written by bridge.exe */
 
 static void size_attach(void)
 {
@@ -174,19 +173,26 @@ static BOOL WINAPI fake_set_mode(HANDLE h, DWORD m)
 static BOOL WINAPI fake_sbi(HANDLE h, PCONSOLE_SCREEN_BUFFER_INFO bi)
 {
     if (is_ours(h)) {
-        dbg("sbi h=%p", (void*)h);
+        int cols = g_cols, rows = g_rows;
+        /* The bridge keeps the live size in a shared mapping; prefer it over the
+           COLUMNS/LINES the process started with so a resize is visible here too. */
+        size_attach();
+        if (g_size_view) { cols = g_size_view[0]; rows = g_size_view[1]; }
+        if (cols < 1) cols = 80;
+        if (rows < 1) rows = 24;
+        dbg("sbi h=%p %dx%d", (void*)h, cols, rows);
         memset(bi, 0, sizeof(*bi));
-        bi->dwSize.X = (SHORT)g_cols;
-        bi->dwSize.Y = (SHORT)g_rows;
+        bi->dwSize.X = (SHORT)cols;
+        bi->dwSize.Y = (SHORT)rows;
         bi->dwCursorPosition.X = 0;
         bi->dwCursorPosition.Y = 0;
         bi->wAttributes = 0x07;
         bi->srWindow.Left = 0;
         bi->srWindow.Top = 0;
-        bi->srWindow.Right = (SHORT)(g_cols - 1);
-        bi->srWindow.Bottom = (SHORT)(g_rows - 1);
-        bi->dwMaximumWindowSize.X = (SHORT)g_cols;
-        bi->dwMaximumWindowSize.Y = (SHORT)g_rows;
+        bi->srWindow.Right = (SHORT)(cols - 1);
+        bi->srWindow.Bottom = (SHORT)(rows - 1);
+        bi->dwMaximumWindowSize.X = (SHORT)cols;
+        bi->dwMaximumWindowSize.Y = (SHORT)rows;
         return TRUE;
     }
     return real_GetConsoleScreenBufferInfo(h, bi);
@@ -220,12 +226,14 @@ typedef BOOL (WINAPI *PFN_WriteConsoleA2)(HANDLE, const CHAR *, DWORD, LPDWORD, 
 typedef BOOL (WINAPI *PFN_ReadConsoleW2)(HANDLE, LPVOID, DWORD, LPDWORD, LPVOID);
 typedef BOOL (WINAPI *PFN_ReadConsoleA2)(HANDLE, LPVOID, DWORD, LPDWORD, LPVOID);
 typedef BOOL (WINAPI *PFN_ReadConsoleInputW2)(HANDLE, PINPUT_RECORD, DWORD, LPDWORD);
+typedef BOOL (WINAPI *PFN_WriteConsoleInputW2)(HANDLE, const INPUT_RECORD *, DWORD, LPDWORD);
 
 static PFN_WriteConsoleW2 real_WriteConsoleW;
 static PFN_WriteConsoleA2 real_WriteConsoleA;
 static PFN_ReadConsoleW2 real_ReadConsoleW;
 static PFN_ReadConsoleA2 real_ReadConsoleA;
 static PFN_ReadConsoleInputW2 real_ReadConsoleInputW;
+static PFN_WriteConsoleInputW2 real_WriteConsoleInputW;
 
 static BOOL WINAPI fake_write_w(HANDLE h, const WCHAR *buf, DWORD len, LPDWORD written, LPVOID rsv)
 {
@@ -525,6 +533,8 @@ static void patch_module(HMODULE mod)
                 patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_ReadConsoleA, (PVOID)fake_read_a);
             else if (!strcmp(name, "ReadConsoleInputW"))
                 patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_ReadConsoleInputW, (PVOID)fake_read_input_w);
+            else if (!strcmp(name, "WriteConsoleInputW"))
+                patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_WriteConsoleInputW, (PVOID)fake_write_input_w);
             else if (!strcmp(name, "CreateFileW"))
                 patch_slot((PVOID *)&thunk->u1.Function, (PVOID)real_CreateFileW, (PVOID)fake_CreateFileW);
             else if (!strcmp(name, "CreateFileA"))
@@ -576,6 +586,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID rsv)
         real_ReadConsoleW = (PFN_ReadConsoleW2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadConsoleW");
         real_ReadConsoleA = (PFN_ReadConsoleA2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadConsoleA");
         real_ReadConsoleInputW = (PFN_ReadConsoleInputW2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "ReadConsoleInputW");
+        real_WriteConsoleInputW = (PFN_WriteConsoleInputW2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "WriteConsoleInputW");
         real_CreateFileW = (PFN_CreateFileW)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateFileW");
         real_CreateFileA = (PFN_CreateFileA)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "CreateFileA");
         real_DuplicateHandle = (PFN_DuplicateHandle)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "DuplicateHandle");

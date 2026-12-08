@@ -220,6 +220,15 @@ static void publish_size(int cols, int rows)
         g_size[0] = cols;
         g_size[1] = rows;
     }
+    /* spoof.dll reads COLUMNS/LINES from the environment at load time, and the child
+       inherits this process's environment, so keep it in step with the pty. */
+    {
+        char value[16];
+        _snprintf(value, sizeof(value), "%d", cols);
+        SetEnvironmentVariableA("COLUMNS", value);
+        _snprintf(value, sizeof(value), "%d", rows);
+        SetEnvironmentVariableA("LINES", value);
+    }
     size_file = getenv("VTTY_SIZE_FILE");
     if (size_file) {
         FILE *f = fopen(size_file, "w");
@@ -256,6 +265,9 @@ static void size_setup(DWORD pid)
     if (cols <= 0) cols = 80;
     if (rows <= 0) rows = 24;
     publish_size(cols, rows);
+    dbg("size_setup: map=%p view=%p map_now=%dx%d published=%dx%d",
+        (void *)g_size_map, (void *)g_size,
+        g_size ? g_size[0] : -1, g_size ? g_size[1] : -1, cols, rows);
 }
 
 static DWORD WINAPI size_thread(LPVOID p)
