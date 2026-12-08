@@ -19,28 +19,28 @@ into separate key presses, so:
 ## Architecture
 
 ```
-mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
+mintty (pty)  <-->  node (+ spoof.dll)      bridge.exe: spawn + inject + size
 ```
 
-- **bridge.exe** creates two pipes for the child, injects `spoof.dll` into it, and
-  copies bytes: pty stdin -> child stdin, child stdout -> pty stdout. mintty renders
-  the child's ANSI output itself, so no screen emulation is needed.
-- **spoof.dll** is injected into the child and makes the pipes look like a Windows
-  console (a TTY): `GetFileType`, `GetConsoleMode`, `SetConsoleMode`,
+The child inherits the pty handles directly; nothing sits between it and the terminal.
+
+- **bridge.exe** is only an injector: it resets the terminal's input modes, drops
+  whatever is still queued in the pty, starts the child suspended with the inherited
+  stdio, injects `spoof.dll`, publishes the pty size into a shared mapping, and waits
+  for the child to exit (returning its exit code). No pipes, no byte pumps.
+- **spoof.dll** is injected into the child and makes the inherited handles look like a
+  Windows console (a TTY): `GetFileType`, `GetConsoleMode`, `SetConsoleMode`,
   `GetConsoleScreenBufferInfo`, `GetConsoleCursorInfo`, `GetNumberOfConsoleInputEvents`,
   `CreateFileW("CONOUT$"/"CONIN$")`, `DuplicateHandle`, `WriteConsoleW`/`A`,
   `ReadConsoleW`/`A` and `ReadConsoleInputW`.
 - Input is emulated asynchronously because that is how libuv expects a console:
-  `RegisterWaitForSingleObject` is redirected to an event, a reader thread fills a
-  buffer and signals it, and `ReadConsoleInputW` only ever returns buffered bytes
-  (one key-down record per byte, never blocking the event loop).
-- The bridge puts the terminal into a known input state at startup (mouse and focus
-  reporting off) and discards whatever is still queued in the pty there: those bytes
-  belong to a previous program, and a TUI would render them as text.
-- Replies to terminal queries (`CSI ... R`, `CSI ... c`, DCS and OSC strings) are still
-  dropped on the way in - a TUI renders them as text when it is not expecting them, and
-  the bridge no longer needs any of them. `VTTY_KEEP_REPLIES=1` forwards them instead,
-  for applications that do handle their own replies.
+  `RegisterWaitForSingleObject` is redirected to an event, a reader thread reads the
+  pty, decodes UTF-8 and signals it, and `ReadConsoleInputW` only ever returns buffered
+  bytes (one key-down record per byte, never blocking the event loop).
+- Replies to terminal queries (`CSI ... R`, `CSI ... c`, DCS and OSC strings) are
+  dropped in that reader thread - a TUI renders them as text when it is not expecting
+  them, and nothing needs them. `VTTY_KEEP_REPLIES=1` forwards them instead, for
+  applications that do handle their own replies.
 
   This is not just tidiness. A bundled colour query is answered with a DA1 (`CSI ? ... c`)
   sentinel *last*, and pi - for one - throws its pending query away the moment DA1
@@ -59,9 +59,13 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
 
 | Path | Purpose |
 |---|---|
-| `spoof.c`, `spoof.dll` | injected DLL: TTY spoofing + console-API emulation over pipes |
-| `bridge.c`, `bridge.exe` | launcher: pipes the child, injects the DLL, copies bytes |
+| `spoof.c`, `spoof.dll` | injected DLL: TTY spoofing + console-API emulation over the inherited handles + input filtering |
+| `bridge.c`, `bridge.exe` | injector: spawns the child on the pty, injects the DLL, publishes the window size |
 | `tools/key.c` | test aid: focus a window by title and send Enter / paste / Shift+Insert |
+| `tools/send.c` | test aid: type text, press keys, click/drag/hover, resize a window by title or `#pid` |
+| `tools/shot.c` | test aid: save a window's pixels (PrintWindow, so occlusion does not matter) |
+| `tools/probe-stdin.sh`, `tools/probe-stdin.js` | scripted input through the bridge, records what the child actually got |
+| `tools/ptyprobe.js` | the same child-side recorder for real-pty tests (`docs/HANDOFF.md` §10) |
 | `tools/archive/*.js` | older probe scripts, kept for reference |
 
 ## Build
@@ -69,20 +73,29 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
 MinGW-w64 (`gcc`) on Windows:
 
 ```bash
-./build.sh
+./build.sh                 # spoof.dll, bridge.exe, tools/{key,send,shot}.exe
 ```
+
+Debugging switches: `VTTY_DEBUG=1` logs what the injector does to `%TEMP%\bridge-debug.log`,
+`SPOOF_DEBUG=1` logs the input decisions (dropped replies, idle flushes, delivered bytes)
+to `%TEMP%\spoof.log`.
 
 ## Run
 
-Inside mintty, through a small shell wrapper (kept in the foreground on purpose, so
-the pty stays in raw mode):
+Inside mintty, through a small shell wrapper kept in the foreground on purpose (let
+cygwin hand the pty to a native binary and you lose raw mode):
 
 ```sh
 stty raw -echo
-exec_but_keep_shell /d/git2/codebuddy/vtty/bridge.exe \
+VTTY_STTY=$(cygpath -w /usr/bin/stty.exe) \
+  /d/git2/codebuddy/vtty/bridge.exe \
     "$(cygpath -w /c/node-win7/node.exe)" \
     "$(cygpath -w /path/to/app.js)" --your --args
 ```
+
+`C:\3rd_part\bin\pi` is the deployed example: it sets `VTTY_STTY`, `PI_TUI_ESC_TIMEOUT`,
+runs `stty raw -echo`, runs the bridge, then restores the terminal (`stty sane`) and
+shows the cursor again.
 
 The window size is read from the pty with `stty size` (a native process may read
 termios even though it cannot write it) and reported through the faked console API; it
@@ -91,8 +104,13 @@ event.
 
 ## Status
 
-Works: output rendering, keyboard input, multi-line paste with bracketed-paste
-markers, and live resize.
+Works: output rendering, keyboard input (including multi-byte UTF-8), multi-line paste
+with bracketed-paste markers, mouse click/drag, and live resize.
+
+Since the input filtering moved into `spoof.dll`, bridge.exe no longer copies bytes: it
+spawns the child on the pty, injects the DLL and keeps the window size up to date. That
+removes a copy and a byte-level state machine from the path - the DLL is the only reader
+of the input stream, so it can filter, decode and deliver from one place.
 
 Live resize needs no cooperation from the terminal: the bridge polls `stty size` for the
 pty's window size, publishes it to `spoof.dll`, and the DLL turns a change into the
