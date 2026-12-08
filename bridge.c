@@ -294,6 +294,7 @@ static DWORD WINAPI size_thread(LPVOID p)
  */
 static int rp_state, rp_len;
 static char rp_buf[256];
+static int drop_motion = 1;      /* VTTY_KEEP_MOTION=1 keeps pointer-motion reports */
 
 static int filter_replies(const char *in, int n, char *out)
 {
@@ -313,7 +314,23 @@ static int filter_replies(const char *in, int n, char *out)
             break;
         case 2:                                   /* inside CSI */
             if (c >= 0x40 && c <= 0x7e) {
-                if (c != 'R' && c != 'c') {        /* R = DSR, c = DA: replies */
+                int keep = (c != 'R' && c != 'c');   /* R = DSR, c = DA: replies */
+                if (keep && drop_motion && rp_len > 1 && rp_buf[0] == '<') {
+                    /* SGR mouse report: ESC [ < b ; x ; y M/m. The motion bit (32) is set
+                       for pointer movement without a button, which a terminal sends in a
+                       constant stream once ?1003h is on. Line-oriented prompts (readline
+                       and friends) do not parse those and print them as text, and the
+                       stream buries the ESC that cancels them, so movement is dropped
+                       while clicks, releases and wheel events still get through. */
+                    int button = atoi(rp_buf + 1);
+                    /* Motion with no button held (code 3: hover) is the constant stream;
+                       dragging (32..34, a button plus motion) stays a normal event. */
+                    if ((button & 32) && (button & 3) == 3) {
+                        keep = 0;
+                        dbg("dropped hover report (button %d)", button);
+                    }
+                }
+                if (keep) {
                     out[o++] = 27; out[o++] = '[';
                     for (int k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
                     out[o++] = c;
@@ -352,6 +369,7 @@ static DWORD WINAPI copy_thread(LPVOID p)
     DWORD n = 0, w = 0;
     int from_stdin = (a->in == GetStdHandle(STD_INPUT_HANDLE));
     int filter = from_stdin && !getenv("VTTY_KEEP_REPLIES");
+    if (getenv("VTTY_KEEP_MOTION")) drop_motion = 0;
 
     while (ReadFile(a->in, buf, sizeof(buf), &n, NULL) && n > 0) {
         if (from_stdin && filter) {
