@@ -1,31 +1,33 @@
 /*
- * bridge.c - spawn a child with pipe stdio, inject spoof.dll, and copy bytes
- *            between the child's pipes and this process's own stdio.
+ * bridge.c - spawn a child with the terminal's stdio inherited, inject spoof.dll,
+ *            and keep the child's idea of the window size up to date.
  *
  * Run under mintty via:
  *   sh -c 'stty raw -echo; exec bridge.exe node app.js'
  * mintty renders the child's ANSI output natively and delivers keyboard input as
- * raw bytes, which is exactly what a TUI needs. spoof.dll makes the child's pipes
- * look like a console so it runs in its TUI mode.
+ * raw bytes, which is exactly what a TUI needs. spoof.dll makes the inherited
+ * handles look like a Windows console so the child runs in its TUI mode, and it
+ * does the input-side work itself: UTF-8 decoding, key events, and dropping the
+ * terminal's own replies (which a TUI would otherwise render as text).
  *
- * The window size is published to spoof.dll through a small shared mapping; it is
- * refreshed by asking the pty itself (`stty size`) rather than by querying the
- * terminal, because a query/reply round trip is fragile here: the reply can be
+ * The bridge is deliberately dumb: it starts the process suspended so the DLL is in
+ * place before the runtime looks at its stdio, publishes the pty size into a shared
+ * mapping for the DLL, and waits. No pipes, no byte pumps - the child talks to the
+ * pty directly, which is one less copy and one less state machine in the path.
+ *
+ * The window size is read from the pty itself (`stty size`) rather than by querying
+ * the terminal, because a query/reply round trip is fragile here: the reply can be
  * swallowed by whichever component happens to be parsing, or echoed into the pane.
  * Reading the pty's termios needs no cooperation from the terminal, and works from
  * a native process (it only reads, never writes, termios).
- *
- * Because the bridge no longer asks the terminal anything, every byte arriving on
- * stdin belongs to the child: terminal replies to the *child's* own queries (cursor
- * position, device attributes, colours) now reach it instead of being dropped.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <wchar.h>
-#include <ctype.h>
 #include <stdarg.h>
+#include <stdlib.h>
 #include <string.h>
 
 static wchar_t g_dll[MAX_PATH];
@@ -109,7 +111,29 @@ static int inject(DWORD pid, const wchar_t *dll)
     return rc != 0;
 }
 
-typedef struct { HANDLE in; HANDLE out; } CopyArgs;
+/* ---- standard handles ------------------------------------------------------ */
+
+/* The child gets the pty itself; ours are only duplicates. Cygwin's handles are not
+   necessarily inheritable, so the copies are made inheritable explicitly and the
+   originals are left alone. */
+static int dup_inherit(HANDLE src, HANDLE *dst)
+{
+    if (!src || src == INVALID_HANDLE_VALUE) return 0;
+    return DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), dst,
+                           0, TRUE, DUPLICATE_SAME_ACCESS) != 0;
+}
+
+static int inherit_std_handles(HANDLE *in, HANDLE *out, HANDLE *err)
+{
+    if (!dup_inherit(GetStdHandle(STD_INPUT_HANDLE), in) ||
+        !dup_inherit(GetStdHandle(STD_OUTPUT_HANDLE), out)) {
+        dbg("duplicating std handles failed: %lu", (unsigned long)GetLastError());
+        return 0;
+    }
+    /* a child with no stderr of its own should not lose its diagnostics */
+    if (!dup_inherit(GetStdHandle(STD_ERROR_HANDLE), err)) *err = *out;
+    return 1;
+}
 
 /* ---- terminal size --------------------------------------------------------- */
 
@@ -150,7 +174,7 @@ static int find_stty(wchar_t *out, DWORD cap)
 }
 
 /* Ask the pty for its size: `stty size` prints "rows cols". The child inherits our
-   stdin (the pty) and nothing else - the handle list keeps our own pipes in. */
+   stdin (the pty) and nothing else. */
 static int read_pty_size(int *cols, int *rows)
 {
     wchar_t stty[MAX_PATH];
@@ -245,7 +269,6 @@ static void size_setup(DWORD pid)
 {
     char name[64];
     int cols = 0, rows = 0;
-    char *c = NULL, *r = NULL;
     char buf[64];
 
     _snprintf(name, sizeof(name), "Local\\vtty-size-%lu", (unsigned long)pid);
@@ -256,18 +279,15 @@ static void size_setup(DWORD pid)
     if (!read_pty_size(&cols, &rows)) {
         /* No stty to ask: fall back to what the shell exported. */
         DWORD n = GetEnvironmentVariableA("COLUMNS", buf, sizeof(buf));
-        if (n > 0 && n < sizeof(buf)) { buf[n] = 0; c = buf; cols = atoi(c); }
+        if (n > 0 && n < sizeof(buf)) { buf[n] = 0; cols = atoi(buf); }
         n = GetEnvironmentVariableA("LINES", buf, sizeof(buf));
-        if (n > 0 && n < sizeof(buf)) { buf[n] = 0; r = buf; rows = atoi(r); }
-        (void)c;
-        (void)r;
+        if (n > 0 && n < sizeof(buf)) { buf[n] = 0; rows = atoi(buf); }
     }
     if (cols <= 0) cols = 80;
     if (rows <= 0) rows = 24;
     publish_size(cols, rows);
-    dbg("size_setup: map=%p view=%p map_now=%dx%d published=%dx%d",
-        (void *)g_size_map, (void *)g_size,
-        g_size ? g_size[0] : -1, g_size ? g_size[1] : -1, cols, rows);
+    dbg("size_setup: map=%p view=%p published=%dx%d",
+        (void *)g_size_map, (void *)g_size, cols, rows);
 }
 
 static DWORD WINAPI size_thread(LPVOID p)
@@ -283,202 +303,15 @@ static DWORD WINAPI size_thread(LPVOID p)
     return 0;
 }
 
-/* ---- terminal replies on the way in --------------------------------------- */
-/*
- * Some terminals answer queries the application makes (cursor position, device
- * attributes, XTVERSION ...). Those bytes reach the application as console input,
- * which a TUI renders as text when it is not expecting them, so CSI ... R / CSI ... c
- * replies and DCS strings are dropped here. Everything else, keyboard and mouse
- * included, passes through untouched. VTTY_KEEP_REPLIES=1 disables the filter for
- * applications that do handle their own replies.
- */
-static int rp_state, rp_len;
-static char rp_buf[256];
-static int drop_motion = 1;      /* VTTY_KEEP_MOTION=1 keeps pointer-motion reports */
-/* How long a partial sequence may sit before it is handed over (see filter_flush). */
-#define FILTER_IDLE_FLUSH_MS 30
-
-static int filter_replies(const char *in, int n, char *out)
-{
-    int i, o = 0;
-
-    for (i = 0; i < n; i++) {
-        char c = in[i];
-        switch (rp_state) {
-        case 0:                                   /* idle */
-            if (c == 27) rp_state = 1;
-            else out[o++] = c;
-            break;
-        case 1:                                   /* after a lone ESC */
-            if (c == '[') { rp_state = 2; rp_len = 0; }        /* maybe CSI reply/mouse */
-            else if (c == ']') { rp_state = 4; rp_len = 0; }   /* OSC reply: drop */
-            else if (c == 'P') { rp_state = 5; rp_len = 0; }   /* DCS reply: drop */
-            else { out[o++] = 27; out[o++] = c; rp_state = 0; } /* an Alt/ESC key combo */
-            break;
-        case 2:                                   /* inside CSI: ESC [ ... final */
-            if (c >= 0x40 && c <= 0x7e) {
-                int keep = (c != 'R' && c != 'c');   /* DSR / DA answers are replies too */
-                if (keep && rp_len > 1 && rp_buf[0] == '<' && drop_motion) {
-                    /* ESC [ < b ; x ; y M/m - motion bit plus button code 3 means the
-                       pointer only moved, which a terminal streams once ?1003h is on and
-                       any non-mouse-aware prompt would print as text. Clicks, drags and
-                       wheel events keep their button code and pass. */
-                    int button = atoi(rp_buf + 1);
-                    if ((button & 32) && (button & 3) == 3) {
-                        keep = 0;
-                        dbg("dropped hover report (button %d)", button);
-                    }
-                }
-                if (keep) {
-                    int k;
-                    out[o++] = 27;
-                    out[o++] = '[';
-                    for (k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
-                    out[o++] = c;
-                } else if (c == 'R' || c == 'c') {
-                    dbg("dropped CSI reply (final '%c')", c);
-                }
-                rp_state = 0;
-                rp_len = 0;
-            } else if (rp_len < (int)sizeof(rp_buf)) {
-                rp_buf[rp_len++] = c;
-            } else {
-                rp_state = 0;
-                rp_len = 0;
-            }
-            break;
-        case 4:                                   /* inside OSC: drop until BEL or ST */
-            if (c == 7) { dbg("dropped OSC reply"); rp_state = 0; }
-            else if (c == 27) rp_state = 6;
-            break;
-        case 6:                                   /* OSC saw ESC: ST? */
-            if (c == '\\') { dbg("dropped OSC reply"); rp_state = 0; }
-            else rp_state = 4;
-            break;
-        case 5:                                   /* inside DCS: drop until ST */
-            if (c == 27) rp_state = 7;
-            break;
-        default:                                  /* DCS saw ESC: ST? */
-            rp_state = (c == '\\') ? 0 : 5;
-            break;
-        }
-    }
-    return o;
-}
-
-/* Emit whatever the filter is holding on to. A reply always starts ESC plus at least one
-   more byte, so a lone ESC can only be the Escape key - but the filter waits for that
-   second byte, and a keypress never sends one. Called on a short idle timeout. */
-static int filter_flush(char *out)
-{
-    int o = 0;
-
-    /* A bare ESC is settled by silence - nothing can follow it, so it is the Escape key.
-       A CSI that has not seen its final byte is handed over as it arrived. An OSC/DCS is
-       left alone: its terminator may just be a few milliseconds late, and dropping its
-       state here would let the payload through as if it had been typed. */
-    if (rp_state == 1) {
-        out[o++] = 27;
-        rp_state = 0;
-    } else if (rp_state == 2) {
-        int k;
-        out[o++] = 27;
-        out[o++] = '[';
-        for (k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
-        rp_state = 0;
-        rp_len = 0;
-    }
-    return o;
-}
-
-/* ---- byte pump ------------------------------------------------------------- */
-
-static DWORD WINAPI copy_thread(LPVOID p)
-{
-    CopyArgs *a = (CopyArgs *)p;
-    char buf[8192], out[sizeof(buf) * 2];
-    DWORD n = 0, w = 0;
-    int from_stdin = (a->in == GetStdHandle(STD_INPUT_HANDLE));
-    int filter = from_stdin && !getenv("VTTY_KEEP_REPLIES");
-    if (getenv("VTTY_KEEP_MOTION")) drop_motion = 0;
-
-    if (from_stdin && filter) {
-        /* Poll rather than block: a pending partial sequence has to be flushed once the
-           input goes quiet, otherwise a bare ESC (the Escape key) is never handed over.
-           WaitForSingleObject/HANDLE waitability is no help here - a pipe handle reports
-           itself signaled even when there is nothing to read. */
-        DWORD last_activity = GetTickCount();
-        for (;;) {
-            DWORD avail = 0, got = 0, kept;
-            if (!PeekNamedPipe(a->in, NULL, 0, NULL, &avail, NULL)) {
-                /* not a pipe (a real console): plain blocking read, no flushing */
-                if (!ReadFile(a->in, buf, sizeof(buf), &n, NULL) || n == 0) break;
-                kept = (DWORD)filter_replies(buf, (int)n, out);
-                if (kept > 0 && !WriteFile(a->out, out, kept, &w, NULL)) break;
-                continue;
-            }
-            if (avail > 0) {
-                if (!ReadFile(a->in, buf, sizeof(buf), &got, NULL) || got == 0) break;
-                last_activity = GetTickCount();
-                {
-                    static int in_logged;
-                    if (in_logged < 40) {
-                        int k;
-                        char hex[3 * 48 + 4];
-                        int at = 0;
-                        for (k = 0; k < (int)got && k < 44; k++)
-                            at += _snprintf(hex + at, sizeof(hex) - at, "%02x ", (unsigned char)buf[k]);
-                        dbg("input %lu bytes: %s (state %d)", (unsigned long)got, hex, rp_state);
-                        in_logged++;
-                    }
-                }
-                kept = (DWORD)filter_replies(buf, (int)got, out);
-                if (kept > 0) {
-                    static int logged;
-                    if (logged < 40) {
-                        int k;
-                        char hex[3 * 64 + 4];
-                        int at = 0;
-                        for (k = 0; k < (int)kept && k < 48; k++)
-                            at += _snprintf(hex + at, sizeof(hex) - at, "%02x ", (unsigned char)out[k]);
-                        dbg("deliver %lu bytes: %s", (unsigned long)kept, hex);
-                        logged++;
-                    }
-                    if (!WriteFile(a->out, out, kept, &w, NULL)) break;
-                }
-                continue;
-            }
-            if (GetTickCount() - last_activity >= FILTER_IDLE_FLUSH_MS) {
-                int flushed = filter_flush(out);
-                if (flushed > 0) {
-                    dbg("idle flush: %d bytes", flushed);
-                    if (!WriteFile(a->out, out, (DWORD)flushed, &w, NULL)) break;
-                    last_activity = GetTickCount();
-                    continue;
-                }
-            }
-            Sleep(2);
-        }
-    } else {
-        while (ReadFile(a->in, buf, sizeof(buf), &n, NULL) && n > 0) {
-            if (!WriteFile(a->out, buf, n, &w, NULL)) break;
-        }
-    }
-    if (a->out != GetStdHandle(STD_OUTPUT_HANDLE)) CloseHandle(a->out);
-    return 0;
-}
-
 int main(void)
 {
     int argc = 0;
     wchar_t **argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     wchar_t cmdline[32768];
-    SECURITY_ATTRIBUTES sa;
-    HANDLE in_r = NULL, in_w = NULL, out_r = NULL, out_w = NULL;
     STARTUPINFOW si;
     PROCESS_INFORMATION pi;
-    CopyArgs *a1, *a2;
-    HANDLE t1, t2;
+    HANDLE in_h = NULL, out_h = NULL, err_h = NULL;
+    DWORD code = 0;
 
     if (argc < 2) {
         fwprintf(stderr, L"usage: bridge <command> [args...]\n");
@@ -488,14 +321,6 @@ int main(void)
         fwprintf(stderr, L"bridge: spoof.dll not found next to the exe\n");
         return 2;
     }
-
-    sa.nLength = sizeof(sa);
-    sa.lpSecurityDescriptor = NULL;
-    sa.bInheritHandle = TRUE;
-    if (!CreatePipe(&in_r, &in_w, &sa, 128 * 1024)) return 2;
-    if (!CreatePipe(&out_r, &out_w, &sa, 128 * 1024)) return 2;
-    SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
 
     /* Put the terminal into a known input state and throw away anything it still has
        queued: a previous program can leave mouse tracking on, and replies to queries it
@@ -521,14 +346,20 @@ int main(void)
         dbg("startup: discarded %d stale input bytes", drained);
     }
 
+    if (!inherit_std_handles(&in_h, &out_h, &err_h)) {
+        fwprintf(stderr, L"bridge: cannot hand the terminal to the child (%lu)\n",
+                 (unsigned long)GetLastError());
+        return 2;
+    }
+
     build_cmdline(cmdline, 32768, argc, argv, 1);
 
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in_r;
-    si.hStdOutput = out_w;
-    si.hStdError = out_w;
+    si.hStdInput = in_h;
+    si.hStdOutput = out_h;
+    si.hStdError = err_h;
 
     if (!CreateProcessW(NULL, cmdline, NULL, NULL, TRUE,
                         CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, NULL, NULL, &si, &pi)) {
@@ -536,25 +367,21 @@ int main(void)
         return 2;
     }
     size_setup(pi.dwProcessId);
-    if (!inject(pi.dwProcessId, g_dll))
+    if (!inject(pi.dwProcessId, g_dll)) {
         fwprintf(stderr, L"bridge: injecting spoof.dll failed\n");
+    } else {
+        dbg("injected %ls into pid %lu", g_dll, (unsigned long)pi.dwProcessId);
+    }
     ResumeThread(pi.hThread);
     CloseHandle(pi.hThread);
-    CloseHandle(in_r);
-    CloseHandle(out_w);
-
-    a1 = (CopyArgs *)malloc(sizeof(*a1));
-    a2 = (CopyArgs *)malloc(sizeof(*a2));
-    a1->in = GetStdHandle(STD_INPUT_HANDLE); a1->out = in_w;
-    a2->in = out_r;                          a2->out = GetStdHandle(STD_OUTPUT_HANDLE);
-    t1 = CreateThread(NULL, 0, copy_thread, a1, 0, NULL);
-    t2 = CreateThread(NULL, 0, copy_thread, a2, 0, NULL);
+    CloseHandle(in_h);
+    CloseHandle(out_h);
+    if (err_h != out_h) CloseHandle(err_h);
     CloseHandle(CreateThread(NULL, 0, size_thread, NULL, 0, NULL));
 
     WaitForSingleObject(pi.hProcess, INFINITE);
-    { DWORD code = 0; GetExitCodeProcess(pi.hProcess, &code); }
-    TerminateThread(t1, 0);
-    TerminateThread(t2, 0);
+    GetExitCodeProcess(pi.hProcess, &code);
     CloseHandle(pi.hProcess);
-    return 0;
+    dbg("child exited with %lu", (unsigned long)code);
+    return (int)code;
 }

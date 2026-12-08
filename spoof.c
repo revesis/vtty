@@ -1,8 +1,15 @@
 /*
- * spoof.c - injected into node: make its pipe stdio look like a Windows console
- *           (a TTY) so libuv/Ink run the interactive TUI.
+ * spoof.c - injected into node: make the inherited stdio look like a Windows
+ *           console (a TTY) so libuv/Ink run the interactive TUI, and filter the
+ *           terminal's own replies out of the input stream.
  *
- * Size comes from COLUMNS/LINES in the environment (the bridge fills them in).
+ * The child inherits the pty handles directly (the bridge only spawns it, injects
+ * this DLL and publishes the window size), so everything that looks at the input
+ * stream happens here: the reader thread below decodes UTF-8 and drops the bytes a
+ * terminal sends back when the application asked it a question.
+ *
+ * Size comes from COLUMNS/LINES in the environment (the bridge fills them in) and
+ * then from the shared mapping the bridge keeps updated.
  */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -12,13 +19,18 @@
 #include <stdarg.h>
 #include <io.h>
 #include <fcntl.h>
+#include <stdlib.h>
 
 static void dbg(const char *fmt, ...)
 {
+    char path[MAX_PATH];
+    char dir[MAX_PATH];
     FILE *f;
     va_list ap;
     if (!getenv("SPOOF_DEBUG")) return;
-    f = fopen("C:/Users/yuki/AppData/Local/Temp/spoof.log", "a");
+    if (!GetTempPathA(MAX_PATH, dir)) return;
+    _snprintf(path, sizeof(path), "%sspoof.log", dir);
+    f = fopen(path, "a");
     if (!f) return;
     va_start(ap, fmt);
     vfprintf(f, fmt, ap);
@@ -341,20 +353,202 @@ static void in_decode(const unsigned char *b, DWORD n)
     }
 }
 
+/* ---- terminal replies on the way in ---------------------------------------
+ * The terminal answers the application's queries (cursor position, device
+ * attributes, colours, ...). Those bytes arrive on the same stream as the keyboard
+ * and a TUI renders them as text when it is not expecting them, so they are dropped
+ * here: CSI ... R / CSI ... c replies, DCS strings, OSC strings, and pointer *hover*
+ * reports. Everything else - keyboard, clicks, drags, wheel, paste markers - passes
+ * through byte for byte. This used to live in bridge.exe, which had to pump the
+ * bytes to see them; now the child inherits the pty and this thread is the only
+ * reader, so the filter works on the bytes it decodes anyway.
+ *
+ * VTTY_KEEP_REPLIES=1 disables the reply filter, VTTY_KEEP_MOTION=1 the hover one.
+ */
+static int rp_state, rp_len;
+static char rp_buf[256];
+static int g_filter = 1;
+static int g_drop_motion = 1;
+/* How long a partial sequence may sit before it is handed over (see filter_flush). */
+#define FILTER_IDLE_FLUSH_MS 30
+
+static int filter_replies(const unsigned char *in, int n, unsigned char *out)
+{
+    int i, o = 0;
+
+    for (i = 0; i < n; i++) {
+        unsigned char c = in[i];
+        switch (rp_state) {
+        case 0:                                   /* idle */
+            if (c == 27) rp_state = 1;
+            else out[o++] = c;
+            break;
+        case 1:                                   /* after a lone ESC */
+            if (c == '[') { rp_state = 2; rp_len = 0; }        /* maybe CSI reply/mouse */
+            else if (c == ']') { rp_state = 4; rp_len = 0; }   /* OSC reply: drop */
+            else if (c == 'P') { rp_state = 5; rp_len = 0; }   /* DCS reply: drop */
+            else { out[o++] = 27; out[o++] = c; rp_state = 0; } /* an Alt/ESC key combo */
+            break;
+        case 2:                                   /* inside CSI: ESC [ ... final */
+            if (c >= 0x40 && c <= 0x7e) {
+                int keep = (c != 'R' && c != 'c');   /* DSR / DA answers are replies too */
+                if (keep && rp_len > 1 && rp_buf[0] == '<' && g_drop_motion) {
+                    /* ESC [ < b ; x ; y M/m - motion bit plus button code 3 means the
+                       pointer only moved, which a terminal streams once ?1003h is on
+                       and any non-mouse-aware prompt would print as text. Clicks,
+                       drags and wheel events keep their button code and pass. */
+                    char params[16];
+                    int k, button;
+                    for (k = 0; k < rp_len && k < (int)sizeof(params) - 1; k++)
+                        params[k] = rp_buf[k];
+                    params[k] = 0;
+                    button = atoi(params + 1);
+                    if ((button & 32) && (button & 3) == 3) {
+                        keep = 0;
+                        dbg("dropped hover report (button %d)", button);
+                    }
+                }
+                if (keep) {
+                    int k;
+                    out[o++] = 27;
+                    out[o++] = '[';
+                    for (k = 0; k < rp_len; k++) out[o++] = (unsigned char)rp_buf[k];
+                    out[o++] = c;
+                } else if (c == 'R' || c == 'c') {
+                    dbg("dropped CSI reply (final '%c')", c);
+                }
+                rp_state = 0;
+                rp_len = 0;
+            } else if (rp_len < (int)sizeof(rp_buf)) {
+                rp_buf[rp_len++] = (char)c;
+            } else {
+                rp_state = 0;
+                rp_len = 0;
+            }
+            break;
+        case 4:                                   /* inside OSC: drop until BEL or ST */
+            if (c == 7) { dbg("dropped OSC reply"); rp_state = 0; }
+            else if (c == 27) rp_state = 6;
+            break;
+        case 6:                                   /* OSC saw ESC: ST? */
+            if (c == '\\') { dbg("dropped OSC reply"); rp_state = 0; }
+            else rp_state = 4;
+            break;
+        case 5:                                   /* inside DCS: drop until ST */
+            if (c == 27) rp_state = 7;
+            break;
+        default:                                  /* DCS saw ESC: ST? */
+            rp_state = (c == '\\') ? 0 : 5;
+            break;
+        }
+    }
+    return o;
+}
+
+/* Emit whatever the filter is holding on to. A reply always starts ESC plus at least
+   one more byte, so a lone ESC can only be the Escape key - but the filter waits for
+   that second byte, and a keypress never sends one. Called on a short idle timeout. */
+static int filter_flush(unsigned char *out)
+{
+    int o = 0;
+
+    /* A bare ESC is settled by silence - nothing can follow it, so it is the Escape key.
+       A CSI that has not seen its final byte is handed over as it arrived. An OSC/DCS is
+       left alone: its terminator may just be a few milliseconds late, and dropping its
+       state here would let the payload through as if it had been typed. */
+    if (rp_state == 1) {
+        out[o++] = 27;
+        rp_state = 0;
+    } else if (rp_state == 2) {
+        int k;
+        out[o++] = 27;
+        out[o++] = '[';
+        for (k = 0; k < rp_len; k++) out[o++] = (unsigned char)rp_buf[k];
+        rp_state = 0;
+        rp_len = 0;
+    }
+    return o;
+}
+
+/* A partial sequence whose meaning is settled by silence: only a lone ESC (the Escape
+   key) and a CSI missing its final byte. OSC/DCS never time out. */
+static int in_wants_timeout(void) { return rp_state == 1 || rp_state == 2; }
+
+static void in_deliver(const unsigned char *b, DWORD n)
+{
+    if (n == 0) return;
+    if (g_in_lock_ok) EnterCriticalSection(&g_in_lock);
+    in_decode(b, n);
+    SetEvent(g_in_event);
+    if (g_in_lock_ok) LeaveCriticalSection(&g_in_lock);
+}
+
+/* Read stdin, filter it, decode it, wake the consumer.
+ *
+ * A blocking ReadFile is the cheap way to wait for input, but it cannot also time a
+ * pending bare ESC out, so the loop only turns into a PeekNamedPipe poll while the
+ * filter holds something that silence would settle - that is a few milliseconds per
+ * Escape key, and no wakeups at all the rest of the time. */
 static DWORD WINAPI reader_thread(LPVOID p)
 {
     unsigned char tmp[4096];
+    unsigned char out[sizeof(tmp) * 2];
     DWORD n = 0;
+    DWORD last_activity = GetTickCount();
+    int block = 1;
     (void)p;
+
     for (;;) {
+        if (!block) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(g_reader_pipe, NULL, 0, NULL, &avail, NULL)) {
+                block = 1;                    /* not a pipe: no idle timeouts */
+                continue;
+            }
+            if (avail == 0) {
+                if (GetTickCount() - last_activity >= FILTER_IDLE_FLUSH_MS) {
+                    int flushed = filter_flush(out);
+                    if (flushed > 0) {
+                        dbg("idle flush: %d bytes", flushed);
+                        in_deliver(out, (DWORD)flushed);
+                        last_activity = GetTickCount();
+                    }
+                    block = !in_wants_timeout();
+                } else {
+                    Sleep(2);
+                }
+                continue;
+            }
+        }
         if (!ReadFile(g_reader_pipe, tmp, sizeof(tmp), &n, NULL) || n == 0) {
             dbg("reader stop n=%lu err=%lu", (unsigned long)n, (unsigned long)GetLastError());
             break;
         }
-        if (g_in_lock_ok) EnterCriticalSection(&g_in_lock);
-        in_decode(tmp, n);
-        SetEvent(g_in_event);
-        if (g_in_lock_ok) LeaveCriticalSection(&g_in_lock);
+        last_activity = GetTickCount();
+        {
+            int kept = (int)n;
+            static int in_logged, out_logged;
+            if (g_filter) kept = filter_replies(tmp, (int)n, out);
+            /* keep polling while the filter is holding something silence would settle */
+            block = g_filter ? !in_wants_timeout() : 1;
+            if (in_logged < 40) {
+                int k, at = 0;
+                char hex[3 * 48 + 4];
+                for (k = 0; k < (int)n && k < 44; k++)
+                    at += _snprintf(hex + at, sizeof(hex) - at, "%02x ", tmp[k]);
+                dbg("input %lu bytes: %s (state %d)", (unsigned long)n, hex, rp_state);
+                in_logged++;
+            }
+            if (kept > 0 && out_logged < 40) {
+                int k, at = 0;
+                char hex[3 * 64 + 4];
+                for (k = 0; k < kept && k < 48; k++)
+                    at += _snprintf(hex + at, sizeof(hex) - at, "%02x ", out[k]);
+                dbg("deliver %d bytes: %s", kept, hex);
+                out_logged++;
+            }
+            in_deliver(g_filter ? out : tmp, (DWORD)kept);
+        }
     }
     return 0;
 }
@@ -389,6 +583,8 @@ static void in_setup(void)
     remember(g_in_event, 1);
     InitializeCriticalSection(&g_in_lock);
     g_in_lock_ok = 1;
+    if (getenv("VTTY_KEEP_REPLIES")) g_filter = 0;
+    if (getenv("VTTY_KEEP_MOTION")) g_drop_motion = 0;
     CloseHandle(CreateThread(NULL, 0, reader_thread, NULL, 0, NULL));
     CloseHandle(CreateThread(NULL, 0, size_watch_thread, NULL, 0, NULL));
     dbg("in_setup pipe=%p event=%p", (void *)g_reader_pipe, (void *)g_in_event);
