@@ -1,6 +1,2 @@
-*.exe
-*.dll
-*.o
-*.obj
+.build/
 *.log
-*.tmp
