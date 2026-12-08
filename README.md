@@ -41,6 +41,11 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
   dropped on the way in - a TUI renders them as text when it is not expecting them, and
   the bridge no longer needs any of them. `VTTY_KEEP_REPLIES=1` forwards them instead,
   for applications that do handle their own replies.
+- Pointer *hover* reports (`ESC [ < 35 ; x ; y M`, sent in a constant stream once a
+  program enables `?1003h`) are dropped too: a line-oriented prompt (Node's readline,
+  e.g. a "rename session" dialog) prints them as text and the stream buries the ESC
+  that would cancel it. Clicks, drags and wheel events are kept;
+  `VTTY_KEEP_MOTION=1` disables the filter.
 
 ## Layout
 
