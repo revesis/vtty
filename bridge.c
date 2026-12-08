@@ -283,16 +283,84 @@ static DWORD WINAPI size_thread(LPVOID p)
     return 0;
 }
 
+/* ---- terminal replies on the way in --------------------------------------- */
+/*
+ * Some terminals answer queries the application makes (cursor position, device
+ * attributes, XTVERSION ...). Those bytes reach the application as console input,
+ * which a TUI renders as text when it is not expecting them, so CSI ... R / CSI ... c
+ * replies and DCS strings are dropped here. Everything else, keyboard and mouse
+ * included, passes through untouched. VTTY_KEEP_REPLIES=1 disables the filter for
+ * applications that do handle their own replies.
+ */
+static int rp_state, rp_len;
+static char rp_buf[256];
+
+static int filter_replies(const char *in, int n, char *out)
+{
+    int i, o = 0;
+    for (i = 0; i < n; i++) {
+        char c = in[i];
+        switch (rp_state) {
+        case 0:
+            if (c == 27) rp_state = 1;
+            else out[o++] = c;
+            break;
+        case 1:                                   /* after ESC */
+            if (c == '[') { rp_state = 2; rp_len = 0; }
+            else if (c == 'P') { rp_state = 3; }  /* DCS: drop until ST */
+            else if (c == ']') { rp_state = 5; }  /* OSC: drop until BEL or ST */
+            else { out[o++] = 27; out[o++] = c; rp_state = 0; }
+            break;
+        case 2:                                   /* inside CSI */
+            if (c >= 0x40 && c <= 0x7e) {
+                if (c != 'R' && c != 'c') {        /* R = DSR, c = DA: replies */
+                    out[o++] = 27; out[o++] = '[';
+                    for (int k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
+                    out[o++] = c;
+                }
+                rp_state = 0;
+            } else if (rp_len < (int)sizeof(rp_buf)) {
+                rp_buf[rp_len++] = c;
+            } else {
+                rp_state = 0;
+            }
+            break;
+        case 3:                                   /* inside DCS: swallow everything */
+            if (c == 27) rp_state = 4;
+            break;
+        case 5:                                   /* inside OSC */
+            if (c == 7) rp_state = 0;              /* BEL terminates */
+            else if (c == 27) rp_state = 6;
+            break;
+        case 6:                                   /* OSC saw ESC: ST? */
+            rp_state = (c == '\\') ? 0 : 5;
+            break;
+        default:                                  /* DCS saw ESC; look for backslash */
+            rp_state = (c == '\\') ? 0 : 3;
+            break;
+        }
+    }
+    return o;
+}
+
 /* ---- byte pump ------------------------------------------------------------- */
 
 static DWORD WINAPI copy_thread(LPVOID p)
 {
     CopyArgs *a = (CopyArgs *)p;
-    char buf[8192];
+    char buf[8192], out[sizeof(buf) * 2];
     DWORD n = 0, w = 0;
+    int from_stdin = (a->in == GetStdHandle(STD_INPUT_HANDLE));
+    int filter = from_stdin && !getenv("VTTY_KEEP_REPLIES");
 
     while (ReadFile(a->in, buf, sizeof(buf), &n, NULL) && n > 0) {
-        if (!WriteFile(a->out, buf, n, &w, NULL)) break;
+        if (from_stdin && filter) {
+            int kept = filter_replies(buf, (int)n, out);
+            if (kept <= 0) continue;
+            if (!WriteFile(a->out, out, (DWORD)kept, &w, NULL)) break;
+        } else if (!WriteFile(a->out, buf, n, &w, NULL)) {
+            break;
+        }
     }
     if (a->out != GetStdHandle(STD_OUTPUT_HANDLE)) CloseHandle(a->out);
     return 0;
@@ -326,6 +394,30 @@ int main(void)
     if (!CreatePipe(&out_r, &out_w, &sa, 128 * 1024)) return 2;
     SetHandleInformation(in_w, HANDLE_FLAG_INHERIT, 0);
     SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+
+    /* Put the terminal into a known input state and throw away anything it still has
+       queued: a previous program can leave mouse tracking on, and replies to queries it
+       made can still be sitting in the pty. Those bytes belong to nobody - the child
+       has not asked for them - and a TUI would just render them as text. */
+    {
+        static const char reset[] =
+            "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1015l"
+            "\x1b[?1004l\x1b[?2004l";
+        DWORD w = 0;
+        WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), reset, sizeof(reset) - 1, &w, NULL);
+    }
+    {
+        HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+        char junk[512];
+        int drained = 0, rounds;
+        for (rounds = 0; rounds < 64; rounds++) {
+            DWORD avail = 0, got = 0;
+            if (!PeekNamedPipe(in, NULL, 0, NULL, &avail, NULL) || avail == 0) break;
+            if (!ReadFile(in, junk, sizeof(junk), &got, NULL) || got == 0) break;
+            drained += (int)got;
+        }
+        dbg("startup: discarded %d stale input bytes", drained);
+    }
 
     build_cmdline(cmdline, 32768, argc, argv, 1);
 

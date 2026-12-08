@@ -34,9 +34,13 @@ mintty (pty)  <-->  bridge.exe  <-->  pipes  <-->  node (+ spoof.dll)
   `RegisterWaitForSingleObject` is redirected to an event, a reader thread fills a
   buffer and signals it, and `ReadConsoleInputW` only ever returns buffered bytes
   (one key-down record per byte, never blocking the event loop).
-- The bridge never asks the terminal anything, so every byte arriving on stdin belongs
-  to the child: replies to the *application's* own queries (cursor position, device
-  attributes, colours) reach it instead of being dropped.
+- The bridge puts the terminal into a known input state at startup (mouse and focus
+  reporting off) and discards whatever is still queued in the pty there: those bytes
+  belong to a previous program, and a TUI would render them as text.
+- Replies to terminal queries (`CSI ... R`, `CSI ... c`, DCS and OSC strings) are still
+  dropped on the way in - a TUI renders them as text when it is not expecting them, and
+  the bridge no longer needs any of them. `VTTY_KEEP_REPLIES=1` forwards them instead,
+  for applications that do handle their own replies.
 
 ## Layout
 
@@ -75,7 +79,7 @@ event.
 ## Status
 
 Works: output rendering, keyboard input, multi-line paste with bracketed-paste
-markers, terminal replies reaching the application, and live resize.
+markers, and live resize.
 
 Live resize needs no cooperation from the terminal: the bridge polls `stty size` for the
 pty's window size, publishes it to `spoof.dll`, and the DLL turns a change into the
