@@ -295,6 +295,8 @@ static DWORD WINAPI size_thread(LPVOID p)
 static int rp_state, rp_len;
 static char rp_buf[256];
 static int drop_motion = 1;      /* VTTY_KEEP_MOTION=1 keeps pointer-motion reports */
+/* How long a partial sequence may sit before it is handed over (see filter_flush). */
+#define FILTER_IDLE_FLUSH_MS 30
 
 static int filter_replies(const char *in, int n, char *out)
 {
@@ -360,6 +362,30 @@ static int filter_replies(const char *in, int n, char *out)
     return o;
 }
 
+/* Emit whatever the filter is holding on to. A reply always starts ESC plus at least one
+   more byte, so a lone ESC can only be the Escape key - but the filter waits for that
+   second byte, and a keypress never sends one. Called on a short idle timeout. */
+static int filter_flush(char *out)
+{
+    int o = 0;
+    switch (rp_state) {
+    case 1:                                   /* bare ESC: the Escape key */
+        out[o++] = 27;
+        break;
+    case 2:                                   /* partial CSI: hand it over as it came */
+        out[o++] = 27;
+        out[o++] = '[';
+        memcpy(out + o, rp_buf, (size_t)rp_len);
+        o += rp_len;
+        break;
+    default:                                  /* DCS/OSC without a terminator: drop */
+        break;
+    }
+    rp_state = 0;
+    rp_len = 0;
+    return o;
+}
+
 /* ---- byte pump ------------------------------------------------------------- */
 
 static DWORD WINAPI copy_thread(LPVOID p)
@@ -371,13 +397,42 @@ static DWORD WINAPI copy_thread(LPVOID p)
     int filter = from_stdin && !getenv("VTTY_KEEP_REPLIES");
     if (getenv("VTTY_KEEP_MOTION")) drop_motion = 0;
 
-    while (ReadFile(a->in, buf, sizeof(buf), &n, NULL) && n > 0) {
-        if (from_stdin && filter) {
-            int kept = filter_replies(buf, (int)n, out);
-            if (kept <= 0) continue;
-            if (!WriteFile(a->out, out, (DWORD)kept, &w, NULL)) break;
-        } else if (!WriteFile(a->out, buf, n, &w, NULL)) {
-            break;
+    if (from_stdin && filter) {
+        /* Poll rather than block: a pending partial sequence has to be flushed once the
+           input goes quiet, otherwise a bare ESC (the Escape key) is never handed over.
+           WaitForSingleObject/HANDLE waitability is no help here - a pipe handle reports
+           itself signaled even when there is nothing to read. */
+        DWORD last_activity = GetTickCount();
+        for (;;) {
+            DWORD avail = 0, got = 0, kept;
+            if (!PeekNamedPipe(a->in, NULL, 0, NULL, &avail, NULL)) {
+                /* not a pipe (a real console): plain blocking read, no flushing */
+                if (!ReadFile(a->in, buf, sizeof(buf), &n, NULL) || n == 0) break;
+                kept = (DWORD)filter_replies(buf, (int)n, out);
+                if (kept > 0 && !WriteFile(a->out, out, kept, &w, NULL)) break;
+                continue;
+            }
+            if (avail > 0) {
+                if (!ReadFile(a->in, buf, sizeof(buf), &got, NULL) || got == 0) break;
+                last_activity = GetTickCount();
+                kept = (DWORD)filter_replies(buf, (int)got, out);
+                if (kept > 0 && !WriteFile(a->out, out, kept, &w, NULL)) break;
+                continue;
+            }
+            if (GetTickCount() - last_activity >= FILTER_IDLE_FLUSH_MS) {
+                int flushed = filter_flush(out);
+                if (flushed > 0) {
+                    dbg("idle flush: %d bytes", flushed);
+                    if (!WriteFile(a->out, out, (DWORD)flushed, &w, NULL)) break;
+                    last_activity = GetTickCount();
+                    continue;
+                }
+            }
+            Sleep(2);
+        }
+    } else {
+        while (ReadFile(a->in, buf, sizeof(buf), &n, NULL) && n > 0) {
+            if (!WriteFile(a->out, buf, n, &w, NULL)) break;
         }
     }
     if (a->out != GetStdHandle(STD_OUTPUT_HANDLE)) CloseHandle(a->out);
