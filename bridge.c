@@ -336,6 +336,8 @@ static int filter_replies(const char *in, int n, char *out)
                     out[o++] = 27; out[o++] = '[';
                     for (int k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
                     out[o++] = c;
+                } else {
+                    dbg("dropped CSI reply (final '%c', %d params)", c, rp_len);
                 }
                 rp_state = 0;
             } else if (rp_len < (int)sizeof(rp_buf)) {
@@ -348,11 +350,13 @@ static int filter_replies(const char *in, int n, char *out)
             if (c == 27) rp_state = 4;
             break;
         case 5:                                   /* inside OSC */
-            if (c == 7) rp_state = 0;              /* BEL terminates */
+            if (c == 7) { dbg("dropped OSC reply (BEL)"); rp_state = 0; rp_len = 0; }
             else if (c == 27) rp_state = 6;
+            else if (rp_len < (int)sizeof(rp_buf)) rp_buf[rp_len++] = c;
             break;
         case 6:                                   /* OSC saw ESC: ST? */
-            rp_state = (c == '\\') ? 0 : 5;
+            if (c == '\\') { dbg("dropped OSC reply (ST)"); rp_state = 0; rp_len = 0; }
+            else rp_state = 5;
             break;
         default:                                  /* DCS saw ESC; look for backslash */
             rp_state = (c == '\\') ? 0 : 3;
@@ -368,21 +372,16 @@ static int filter_replies(const char *in, int n, char *out)
 static int filter_flush(char *out)
 {
     int o = 0;
-    switch (rp_state) {
-    case 1:                                   /* bare ESC: the Escape key */
+
+    /* Only a bare ESC is settled by silence: nothing else can follow it, so it must be
+       the Escape key. A partially received reply is *not* abandoned - its terminator may
+       simply be a few milliseconds late, and dropping the header here would let the rest
+       of the payload through as if it were typed text (that is exactly how OSC colour
+       replies ended up in the editor). */
+    if (rp_state == 1) {
         out[o++] = 27;
-        break;
-    case 2:                                   /* partial CSI: hand it over as it came */
-        out[o++] = 27;
-        out[o++] = '[';
-        memcpy(out + o, rp_buf, (size_t)rp_len);
-        o += rp_len;
-        break;
-    default:                                  /* DCS/OSC without a terminator: drop */
-        break;
+        rp_state = 0;
     }
-    rp_state = 0;
-    rp_len = 0;
     return o;
 }
 
@@ -415,8 +414,32 @@ static DWORD WINAPI copy_thread(LPVOID p)
             if (avail > 0) {
                 if (!ReadFile(a->in, buf, sizeof(buf), &got, NULL) || got == 0) break;
                 last_activity = GetTickCount();
+                {
+                    static int in_logged;
+                    if (in_logged < 40) {
+                        int k;
+                        char hex[3 * 48 + 4];
+                        int at = 0;
+                        for (k = 0; k < (int)got && k < 44; k++)
+                            at += _snprintf(hex + at, sizeof(hex) - at, "%02x ", (unsigned char)buf[k]);
+                        dbg("input %lu bytes: %s (state %d)", (unsigned long)got, hex, rp_state);
+                        in_logged++;
+                    }
+                }
                 kept = (DWORD)filter_replies(buf, (int)got, out);
-                if (kept > 0 && !WriteFile(a->out, out, kept, &w, NULL)) break;
+                if (kept > 0) {
+                    static int logged;
+                    if (logged < 40) {
+                        int k;
+                        char hex[3 * 64 + 4];
+                        int at = 0;
+                        for (k = 0; k < (int)kept && k < 48; k++)
+                            at += _snprintf(hex + at, sizeof(hex) - at, "%02x ", (unsigned char)out[k]);
+                        dbg("deliver %lu bytes: %s", (unsigned long)kept, hex);
+                        logged++;
+                    }
+                    if (!WriteFile(a->out, out, kept, &w, NULL)) break;
+                }
                 continue;
             }
             if (GetTickCount() - last_activity >= FILTER_IDLE_FLUSH_MS) {
