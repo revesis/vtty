@@ -301,65 +301,56 @@ static int drop_motion = 1;      /* VTTY_KEEP_MOTION=1 keeps pointer-motion repo
 static int filter_replies(const char *in, int n, char *out)
 {
     int i, o = 0;
+
     for (i = 0; i < n; i++) {
         char c = in[i];
         switch (rp_state) {
-        case 0:
+        case 0:                                   /* idle */
             if (c == 27) rp_state = 1;
             else out[o++] = c;
             break;
-        case 1:                                   /* after ESC */
-            if (c == '[') { rp_state = 2; rp_len = 0; }
-            else if (c == 'P') { rp_state = 3; }  /* DCS: drop until ST */
-            else if (c == ']') { rp_state = 5; }  /* OSC: drop until BEL or ST */
-            else { out[o++] = 27; out[o++] = c; rp_state = 0; }
-            break;
-        case 2:                                   /* inside CSI */
-            if (c >= 0x40 && c <= 0x7e) {
-                int keep = (c != 'R' && c != 'c');   /* R = DSR, c = DA: replies */
-                if (keep && drop_motion && rp_len > 1 && rp_buf[0] == '<') {
-                    /* SGR mouse report: ESC [ < b ; x ; y M/m. The motion bit (32) is set
-                       for pointer movement without a button, which a terminal sends in a
-                       constant stream once ?1003h is on. Line-oriented prompts (readline
-                       and friends) do not parse those and print them as text, and the
-                       stream buries the ESC that cancels them, so movement is dropped
-                       while clicks, releases and wheel events still get through. */
-                    int button = atoi(rp_buf + 1);
-                    /* Motion with no button held (code 3: hover) is the constant stream;
-                       dragging (32..34, a button plus motion) stays a normal event. */
-                    if ((button & 32) && (button & 3) == 3) {
-                        keep = 0;
-                        dbg("dropped hover report (button %d)", button);
-                    }
-                }
-                if (keep) {
-                    out[o++] = 27; out[o++] = '[';
-                    for (int k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
-                    out[o++] = c;
-                } else {
-                    dbg("dropped CSI reply (final '%c', %d params)", c, rp_len);
-                }
-                rp_state = 0;
-            } else if (rp_len < (int)sizeof(rp_buf)) {
-                rp_buf[rp_len++] = c;
+        case 1:                                   /* after a lone ESC */
+            if (c == '[') {
+                rp_state = 2;                     /* maybe a mouse report */
             } else {
+                out[o++] = 27;                    /* anything else: pass it straight on */
+                out[o++] = c;
                 rp_state = 0;
             }
             break;
-        case 3:                                   /* inside DCS: swallow everything */
-            if (c == 27) rp_state = 4;
+        case 2:                                   /* after ESC [ */
+            if (c == '<') {
+                rp_state = 3;                     /* SGR mouse: collect its parameters */
+                rp_len = 0;
+            } else {
+                out[o++] = 27;                    /* any other CSI goes through as it came */
+                out[o++] = '[';
+                out[o++] = c;
+                rp_state = 0;
+            }
             break;
-        case 5:                                   /* inside OSC */
-            if (c == 7) { dbg("dropped OSC reply (BEL)"); rp_state = 0; rp_len = 0; }
-            else if (c == 27) rp_state = 6;
-            else if (rp_len < (int)sizeof(rp_buf)) rp_buf[rp_len++] = c;
-            break;
-        case 6:                                   /* OSC saw ESC: ST? */
-            if (c == '\\') { dbg("dropped OSC reply (ST)"); rp_state = 0; rp_len = 0; }
-            else rp_state = 5;
-            break;
-        default:                                  /* DCS saw ESC; look for backslash */
-            rp_state = (c == '\\') ? 0 : 3;
+        case 3:                                   /* inside ESC [ < ... */
+            if (rp_len < (int)sizeof(rp_buf)) rp_buf[rp_len++] = c;
+            if (c == 'M' || c == 'm') {
+                /* ESC [ < b ; x ; y M/m - b's motion bit plus button code 3 means the
+                   pointer merely moved. A terminal sends those in a constant stream once
+                   ?1003h is on, and any non-mouse-aware prompt (a dialog's text input)
+                   prints them as text, so they are dropped. Clicks, drags and wheel
+                   events keep their button code and pass through. */
+                int button = atoi(rp_buf);
+                int hover = drop_motion && (button & 32) && (button & 3) == 3;
+                if (hover) {
+                    dbg("dropped hover report (button %d)", button);
+                } else {
+                    int k;
+                    out[o++] = 27;
+                    out[o++] = '[';
+                    out[o++] = '<';
+                    for (k = 0; k < rp_len; k++) out[o++] = rp_buf[k];
+                }
+                rp_state = 0;
+                rp_len = 0;
+            }
             break;
         }
     }
